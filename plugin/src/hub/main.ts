@@ -5,6 +5,7 @@ import { join } from "path";
 import { apiBase, hubPort, idleMs, loadConfig, loadToken, paths } from "../shared/config.ts";
 import { createLogger } from "../shared/log.ts";
 import { Hub } from "./hub.ts";
+import { resolveRigDir } from "./rig-files.ts";
 import { installCrashLogging, installStopSignals, makeStop } from "./process-guard.ts";
 import { TelegramApi } from "./telegram.ts";
 
@@ -24,7 +25,7 @@ const hub = new Hub({
   filesDir: p.filesDir,
   inboxDir: p.inboxDir,
   execRunsFile: p.execRunsFile,
-  rigDir: join(homedir(), ".agent-rig"),
+  rigDir: resolveRigDir(homedir()),
   repository: join(import.meta.dir, "..", "..", ".."),
   // Every cswap profile links its projects/ here.
   projectsDir: join(homedir(), ".claude", "projects"),

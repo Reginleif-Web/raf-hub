@@ -5,6 +5,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFi
 import { homedir, tmpdir } from "os";
 import { dirname, join, resolve } from "path";
 import { z } from "zod";
+import { resolveRigDir } from "../plugin/src/hub/rig-files.ts";
 import { HubClient, spawnHubDetached } from "../plugin/src/plugin/hub-client.ts";
 import { field } from "../plugin/src/shared/guards.ts";
 import { nullLogger } from "../plugin/src/shared/log.ts";
@@ -57,7 +58,7 @@ const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const root = mkdtempSync(join(tmpdir(), "telegram-hub-systemd-"));
 const state = join(root, "state");
 // Where the fake rig and the hub meet in the container: the hub reads events from here and writes its readiness here.
-const rigDir = join(homedir(), ".agent-rig");
+const rigDir = resolveRigDir(homedir());
 process.once("exit", () => { rmSync(root, { recursive: true, force: true }); });
 const dropin = join(homedir(), ".config", "systemd", "user", "telegram-hub.service.d", "smoke.conf");
 const calls: { method: string; params: unknown }[] = [];

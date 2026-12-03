@@ -1,5 +1,12 @@
-import { mkdtempSync, renameSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
+
+// The data directory of raf: ~/.raf if it exists, else the old ~/.agent-rig. Every file of the hub
+// (events.jsonl, hub-ready.json, hub-restarting.json, terminals/) lives under the directory this returns.
+export function resolveRigDir(home: string, exists: (path: string) => boolean = existsSync): string {
+  const next = join(home, ".raf");
+  return exists(next) ? next : join(home, ".agent-rig");
+}
 
 export type RigFile = "events.offset" | "hub-restarting.json" | "hub-ready.json";
 
