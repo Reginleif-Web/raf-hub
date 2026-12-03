@@ -1,18 +1,56 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
 import { join } from "path";
 import { findRig, rigAction } from "../src/hub/rig.ts";
-import { resolveRigDir } from "../src/hub/rig-files.ts";
+import { type HomePorts, resolveRigDir } from "../src/hub/rig-files.ts";
 import { en } from "../src/shared/i18n/en.ts";
 import { ru } from "../src/shared/i18n/ru.ts";
 import { platformFor } from "../src/shared/platform.ts";
 
 describe("the data directory of raf", () => {
   const home = join("/home", "test");
-  test("~/.raf wins when it exists", () => {
-    expect(resolveRigDir(home, path => path === join(home, ".raf") || path === join(home, ".agent-rig"))).toBe(join(home, ".raf"));
+  const raf = join(home, ".raf");
+  const legacy = join(home, ".agent-rig");
+  const note = (bridge: unknown) => JSON.stringify({ version: 1, movedAt: "t", bridge });
+  const ports = (o: { raf?: boolean; legacy?: boolean; link?: boolean; text?: string }): HomePorts => ({
+    exists: path => (path === raf && !!o.raf) || (path === legacy && !!o.legacy),
+    isLink: path => path === legacy && !!o.link,
+    isFile: () => false,
+    readText: path => { if (path === join(raf, "migration.json") && o.text !== undefined) return o.text; throw new Error("missing"); },
   });
-  test("~/.agent-rig is the fallback when ~/.raf is absent", () => {
-    expect(resolveRigDir(home, () => false)).toBe(join(home, ".agent-rig"));
+  test("legacy only: ~/.agent-rig", () => {
+    expect(resolveRigDir(home, ports({ legacy: true }))).toBe(legacy);
+  });
+  test("neither exists: ~/.raf (fresh machine)", () => {
+    expect(resolveRigDir(home, ports({}))).toBe(raf);
+  });
+  test("pending bridge: ~/.raf with bridge null and a real ~/.agent-rig keeps ~/.agent-rig", () => {
+    expect(resolveRigDir(home, ports({ raf: true, legacy: true, text: note(null) }))).toBe(legacy);
+  });
+  test("bridged: ~/.agent-rig is a link, ~/.raf wins even when the note says pending", () => {
+    expect(resolveRigDir(home, ports({ raf: true, legacy: true, link: true, text: note(null) }))).toBe(raf);
+  });
+  test("a finished bridge note, a missing or unreadable note, or no ~/.agent-rig: ~/.raf", () => {
+    expect(resolveRigDir(home, ports({ raf: true, legacy: true, text: note({ backup: "b", at: "t" }) }))).toBe(raf);
+    expect(resolveRigDir(home, ports({ raf: true, legacy: true }))).toBe(raf);
+    expect(resolveRigDir(home, ports({ raf: true, legacy: true, text: "{" }))).toBe(raf);
+    expect(resolveRigDir(home, ports({ raf: true }))).toBe(raf);
+  });
+  test("on a real disk: legacy only, pending, and a junction", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rig-home-"));
+    try {
+      mkdirSync(join(dir, ".agent-rig"));
+      expect(resolveRigDir(dir)).toBe(join(dir, ".agent-rig"));
+      mkdirSync(join(dir, ".raf"));
+      writeFileSync(join(dir, ".raf", "migration.json"), note(null));
+      expect(resolveRigDir(dir)).toBe(join(dir, ".agent-rig"));
+      rmSync(join(dir, ".agent-rig"), { recursive: true });
+      symlinkSync(join(dir, ".raf"), join(dir, ".agent-rig"), "junction");
+      expect(resolveRigDir(dir)).toBe(join(dir, ".raf"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
