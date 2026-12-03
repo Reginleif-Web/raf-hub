@@ -94,8 +94,8 @@ describe("rig errors are data, rendered in the language shown", () => {
       const english = rigErrorText(error, en);
       const russian = rigErrorText(error, ru);
       expect(russian).not.toBe(english);
-      expect(english).toContain("rig");
-      expect(russian).toContain("rig");
+      expect(english).toContain("raf");
+      expect(russian).toContain("raf");
     }
     expect(rigErrorText({ kind: "timeout", seconds: 30 }, ru)).toContain("30");
     expect(rigErrorText({ kind: "exitCode", code: 7, output: "boom" }, ru)).toContain("7");
@@ -155,7 +155,7 @@ describe("rig errors are data, rendered in the language shown", () => {
     f.setLanguage("ru");
     await f.rig.refresh();
     await f.rig.refresh();
-    expect(f.warnings).toEqual(["rig: exit code 1: later"]);
+    expect(f.warnings).toEqual(["raf: exit code 1: later"]);
   });
 
   test("a timed-out language query falls back to English with a warning", async () => {

@@ -49,7 +49,7 @@ describe("rig contract", () => {
     f.output({ code: 1, stdout: "", stderr: "later" });
     await f.rig.refresh();
     expect(f.rig.unavailable("pwsh")).toBeUndefined();
-    expect(f.warnings).toEqual(["rig: exit code 1: later"]);
+    expect(f.warnings).toEqual(["raf: exit code 1: later"]);
   });
 
   test("feature JSON refuses missing or extra fields and non-JSON output", async () => {
@@ -60,7 +60,7 @@ describe("rig contract", () => {
       const f = fixture();
       f.output({ code: 0, stdout, stderr: "" });
       expect((await f.rig.refresh()).ok).toBe(false);
-      expect(f.rig.unavailable("cmd")).toContain("rig:");
+      expect(f.rig.unavailable("cmd")).toContain("raf:");
     }
   });
 
@@ -86,7 +86,7 @@ describe("rig contract", () => {
   test("Windows shim and PATH fallback have separate fixed command arguments", () => {
     const lookedUp: string[] = [];
     const file = findRig(platformFor("linux"), "/home/test", name => { lookedUp.push(name); return name.endsWith("/bin/rig") ? name : null; });
-    expect(lookedUp).toEqual(["rig", "/home/test/.local/bin/rig"]);
+    expect(lookedUp).toEqual(["raf", "/home/test/.local/bin/raf", "rig", "/home/test/.local/bin/rig"]);
     expect(file).toBe("/home/test/.local/bin/rig");
     expect(rigInvocation("/bin/rig", ["feature", "cmd", "enable"], platformFor("linux")).argv).toEqual(["/bin/rig", "feature", "cmd", "enable"]);
     expect(rigInvocation("C:\\rig tools\\rig.cmd", ["update"], platformFor("win32"))).toEqual({ argv: ["cmd.exe", "/d", "/v:off", "/s", "/c", '""C:\\rig tools\\rig.cmd" update"'], verbatim: true });
@@ -288,10 +288,10 @@ describe("rig contract", () => {
     for (const args of ["", "bogus", "status now", "language xx"]) {
       expect(rigAction({ name: "rig", args }, en)).toEqual({ ok: false, error: en.rigUsage });
     }
-    expect(en.rigUsage).toContain("/rig status");
-    expect(en.rigUsage).toContain("/rig update");
-    expect(en.rigUsage).toContain("/rig language [en|ru]");
-    expect(en.rigUsage).toContain("/rig feature");
-    expect(en.rigUsage).toContain("/rig feature <name> enable|disable");
+    expect(en.rigUsage).toContain("/raf status");
+    expect(en.rigUsage).toContain("/raf update");
+    expect(en.rigUsage).toContain("/raf language [en|ru]");
+    expect(en.rigUsage).toContain("/raf feature");
+    expect(en.rigUsage).toContain("/raf feature <name> enable|disable");
   });
 });

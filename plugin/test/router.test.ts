@@ -185,7 +185,12 @@ describe("hubCommandOf", () => {
     expect(hubCommandOf("/mode", "test_bot")).toEqual({ name: "mode", args: "" });
   });
 
-  test("/feature is no machine command: only /rig is", () => {
+  test("/raf is the machine command and /rig a hidden alias of it", () => {
+    expect(machineCommandOf("/raf feature telegram disable", "test_bot")).toEqual({ name: "rig", args: "feature telegram disable" });
+    expect(machineCommandOf("/RAF@test_bot status", "test_bot")).toEqual({ name: "rig", args: "status" });
+    expect(machineCommandOf("/raf@other_bot status", "test_bot")).toBeUndefined();
+  });
+  test("/feature is no machine command: only /raf and /rig are", () => {
     expect(machineCommandOf("/rig feature telegram disable", "test_bot")).toEqual({ name: "rig", args: "feature telegram disable" });
     expect(machineCommandOf("/feature", "test_bot")).toBeUndefined();
     expect(machineCommandOf("/feature telegram disable", "test_bot")).toBeUndefined();

@@ -116,7 +116,7 @@ describe("language at start", () => {
     expect((await client.next("language")).language).toBe("en");
     const first = await waitFor(() => fake.callsOf("setMyCommands")[0]);
     expect(first).toBeDefined();
-    expect(menuDescriptions().rig).toBe(en.commandRig);
+    expect(menuDescriptions().raf).toBe(en.commandRig);
   });
 
   test("English when rig is missing", async () => {
@@ -144,7 +144,7 @@ describe("language at start", () => {
     await waitFor(() => fake.callsOf("setMyCommands").length > 0);
     const client = await connect(port);
     expect((await client.next("language")).language).toBe("ru");
-    await waitFor(() => menuDescriptions().rig === ru.commandRig);
+    await waitFor(() => menuDescriptions().raf === ru.commandRig);
     // The wait above would pass vacuously if both catalogs said the same.
     expect(ru.commandRig).not.toBe(en.commandRig);
   });
@@ -156,13 +156,13 @@ describe("language change", () => {
     const { port, hub: running } = await startHub(rig);
     const client = await connect(port);
     expect((await client.next("language")).language).toBe("en");
-    await waitFor(() => menuDescriptions().rig === en.commandRig);
+    await waitFor(() => menuDescriptions().raf === en.commandRig);
     const featuresBefore = featureQueries(rig);
     rig.set("ru");
     await running["onLanguageChanged"]();
     expect((await client.next("language", message => message.language === "ru")).language).toBe("ru");
     expect(featureQueries(rig)).toBeGreaterThan(featuresBefore);
-    await waitFor(() => menuDescriptions().rig === ru.commandRig);
+    await waitFor(() => menuDescriptions().raf === ru.commandRig);
   });
 
   test("a language-changed event in rig's event file does the same, several events cause one re-read", async () => {
@@ -181,7 +181,7 @@ describe("language change", () => {
     await must(running["rigEvents"]).poll();
     expect((await client.next("language", message => message.language === "ru")).language).toBe("ru");
     expect(languageQueries(rig) - queriesBefore).toBe(1);
-    await waitFor(() => menuDescriptions().rig === ru.commandRig);
+    await waitFor(() => menuDescriptions().raf === ru.commandRig);
   });
 
   test("an unchanged language sends nothing to the plugin", async () => {

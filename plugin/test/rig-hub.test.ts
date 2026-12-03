@@ -170,7 +170,8 @@ test("missing rig answers commands, keeps them in the menu and preserves legacy 
   expect(f.texts.every(message => message.text.includes(en.rigMissing))).toBe(true);
   await f.hub["registerCommands"](f.api);
   expect(f.menus[0]).not.toContain("feature");
-  expect(f.menus[0]).toContain("rig");
+  expect(f.menus[0]).toContain("raf");
+  expect(f.menus[0]).not.toContain("rig");
 });
 
 test("a rig that cannot be launched answers with its own reason, not a fixed text", async () => {
@@ -537,7 +538,8 @@ test("a failed menu registration is retried until Telegram accepts the current s
   await f.hub["registerCommands"](f.api);
   expect(attempts).toBe(2);
   expect(f.menus[0]).not.toContain("feature");
-  expect(f.menus[0]).toContain("rig");
+  expect(f.menus[0]).toContain("raf");
+  expect(f.menus[0]).not.toContain("rig");
 });
 
 test("a rig command that ended while the hub was down shows its end after the restart, once", async () => {
@@ -613,4 +615,11 @@ test("pruning old exec records cannot repeat an already handled machine command"
   const resumed = f.track(new Hub(f.options));
   resumed["launchRig"](["update"], { message_id: original.messageId }, { chatId: GROUP });
   expect(f.exec.rigStarts).toHaveLength(1);
+});
+
+test("/raf runs the machine command, and the hidden /rig alias still does", async () => {
+  const f = fixture();
+  await f.update("/raf feature cmd enable", USER);
+  await f.update("/rig feature cmd disable", USER);
+  expect(f.exec.rigStarts).toEqual([["feature", "cmd", "enable"], ["feature", "cmd", "disable"]]);
 });
