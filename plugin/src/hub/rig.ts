@@ -119,8 +119,12 @@ export function rigAction(command: MachineCommand, m: Messages): RigResult<RigAc
 }
 
 export function findRig(platform: Platform = PLATFORM, home = homedir(), which: (file: string) => string | null = Bun.which): string | undefined {
-  const name = platform.windows ? "rig.cmd" : "rig";
-  return which(name) ?? which(platform.join(home, ".local", "bin", name)) ?? undefined;
+  // raf is the command; rig stays as the fallback alias.
+  for (const name of platform.windows ? ["raf.cmd", "rig.cmd"] : ["raf", "rig"]) {
+    const found = which(name) ?? which(platform.join(home, ".local", "bin", name));
+    if (found) return found;
+  }
+  return undefined;
 }
 
 // Quote CRT arguments, then protect both cmd.exe parses (the rig .cmd shim forwards %*).
