@@ -107,7 +107,8 @@ function parseCommand(text: string, botUsername: string | undefined): { name: st
 
 export function machineCommandOf(text: string, botUsername?: string): MachineCommand | undefined {
   const command = parseCommand(text, botUsername);
-  return command && command.name === "rig" ? { name: command.name, args: command.args } : undefined;
+  // /raf is the command; /rig stays a hidden alias (not in the bot menu). Both run the same machine command.
+  return command && (command.name === "raf" || command.name === "rig") ? { name: "rig", args: command.args } : undefined;
 }
 
 function ignore(reason: string): Route {

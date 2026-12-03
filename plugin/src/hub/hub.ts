@@ -152,7 +152,7 @@ function botCommands(m: Messages, bashName: string): { command: string; descript
     { command: "mode", description: m.commandMode },
     { command: "terminal", description: m.commandTerminal },
     { command: "rename", description: m.commandRename },
-    { command: "rig", description: m.commandRig },
+    { command: "raf", description: m.commandRig },
   ];
 }
 
