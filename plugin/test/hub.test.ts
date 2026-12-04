@@ -2329,6 +2329,14 @@ describe("session commands", () => {
       expect(requests).toEqual([]);
     });
 
+    test("a relay started before POST /command existed (404 not-found) falls back to rig", async () => {
+      reply = () => Response.json({ error: "not-found" }, { status: 404 });
+      await startWithRelay();
+      fake.pushUpdate(msg("/compact"));
+      await waitFor(() => edits().includes("✅ Compaction done: 120k → 30k tokens."), WAIT_MS, "result");
+      expect(callsOf("compact")).toEqual([{ sub: "compact", sid: SID, args: [] }]);
+    });
+
     test("only the authorized user's /compact reaches the relay", async () => {
       await startWithRelay();
       fake.pushUpdate(topicMsg({ chatId: GROUP, threadId: TOPIC_ID, fromId: "999", text: "/compact" }));

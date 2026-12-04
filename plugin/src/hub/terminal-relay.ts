@@ -104,6 +104,9 @@ export class TerminalRelay {
       if (result.status === 202) return "queued";
       const error = field(await result.json().catch(() => undefined), "error");
       if (result.status === 409 && error === "command-pending") return "pending";
+      // A relay started before POST /command existed answers 404 not-found: it cannot take the command, so the
+      // caller falls back to rig's path as for a session with no relay.
+      if (result.status === 404 && error === "not-found") return "none";
       throw new Error(`Terminal command failed (${result.status}${typeof error === "string" ? `: ${error}` : ""})`);
     } finally { timers.clearTimer(timer); }
   }
