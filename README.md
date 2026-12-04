@@ -109,6 +109,16 @@ Only the configured group's `allowFrom` users can operate it. Startup messages a
 kept on disk until the plugin reports that the agent saw them. A hub restart reconnects
 to the existing supervisor rather than starting another Claude.
 
+A bare `/compact` in the topic of a supervised session asks the supervisor to run Claude Code's own `/compact`
+for it: the supervisor's authorized `POST /command` endpoint takes `{"name":"compact"}` (the only name in its
+allowlist) and answers `202 {"queued":true}` at once. It types `/compact` and Enter only when the session is idle at
+its prompt (no `esc to interrupt` in the footer, no dialog or menu, and the idle box held for 600 ms), never mid-turn;
+it types into the box first and presses Enter only after the box shows exactly `/compact`, so a draft is never
+submitted. One command waits per terminal (a second request answers `409 command-pending`); a command that finds no free
+session within 10 minutes, or whose terminal exits, is dropped, and the outcome (`pendingCommand` with `state` and
+`reason`) stays on `GET /screen`. `/compact <instructions>`, `/compact <N>`, and a session without a live supervisor
+still go to `rig session compact` as described below.
+
 The supervisor can close a rendered `AskUserQuestion` menu only when that exact
 question already has a result in the transcript. It never selects an answer itself.
 Other menus are shown to the owner. Browser and OS dialogs are not terminal menus:

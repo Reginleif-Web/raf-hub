@@ -2256,6 +2256,89 @@ describe("session commands", () => {
     });
   }
 
+  // A bare /compact of a session a live terminal supervisor owns goes to its relay (POST /command), not to rig. The
+  // relay is a real local server that answers as terminal/server.mjs does; its descriptor is what the supervisor leaves.
+  describe("a bare /compact of a session with a terminal relay", () => {
+    const TOKEN = "a".repeat(64);
+    let relay: ReturnType<typeof Bun.serve>;
+    let requests: { method: string; path: string; auth: string | null; body: unknown }[];
+    let reply: () => Response;
+    beforeEach(() => {
+      requests = [];
+      reply = () => Response.json({ queued: true }, { status: 202 });
+      relay = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(req) {
+        // The hub's scan of its terminals asks GET /screen; this relay only knows the command.
+        if (req.method !== "POST") return Response.json({ error: "not-found" }, { status: 404 });
+        requests.push({ method: req.method, path: new URL(req.url).pathname, auth: req.headers.get("authorization"), body: await req.json() });
+        return reply();
+      } });
+    });
+    afterEach(() => { void relay.stop(true); });
+    const startWithRelay = async (descriptor = true) => {
+      const rigDir = join(dir, "rig");
+      mkdirSync(join(rigDir, "terminals"), { recursive: true });
+      if (descriptor) writeFileSync(join(rigDir, "terminals", `${SID}.json`), JSON.stringify({ schemaVersion: 1, session: SID, generation: "g", pid: process.pid, childPid: process.pid, port: relay.port, token: TOKEN, cwd: CWD }));
+      await start({ rigDir });
+      await enabled(SID);
+    };
+
+    test("asks the relay to run compact and says it is queued, rig is not called", async () => {
+      await startWithRelay();
+      fake.pushUpdate(msg("/compact"));
+      await startedAs(en.compactQueued);
+      expect(requests).toEqual([{ method: "POST", path: "/command", auth: `Bearer ${TOKEN}`, body: { name: "compact" } }]);
+      expect(callsOf("compact")).toEqual([]);
+      expect(sent(en.compactQueued)?.disable_notification).toBe(true);
+    });
+
+    test("the Russian hub words the queued and waiting answers in Russian", () => {
+      // By script property: only the Russian catalog may hold Cyrillic letters as text.
+      expect(ru.compactQueued).toMatch(/\p{Script=Cyrillic}/u);
+      expect(ru.compactPending).toMatch(/\p{Script=Cyrillic}/u);
+    });
+
+    test("a command already waiting in the relay is said so", async () => {
+      reply = () => Response.json({ error: "command-pending" }, { status: 409 });
+      await startWithRelay();
+      fake.pushUpdate(msg("/compact"));
+      const warning = await startedAs(en.compactPending);
+      expect(warning.disable_notification).toBe(false);
+    });
+
+    test("a relay failure is shown as a failed compaction", async () => {
+      reply = () => Response.json({ error: "terminal-exited" }, { status: 409 });
+      await startWithRelay();
+      fake.pushUpdate(msg("/compact"));
+      const warning = await startedAs(en.compactFailed({ error: "Terminal command failed (409: terminal-exited)" }));
+      expect(warning.disable_notification).toBe(false);
+    });
+
+    test("instructions or a window still go to rig, and so does a session without a descriptor", async () => {
+      await startWithRelay();
+      fake.pushUpdate(msg("/compact keep the plan"));
+      await waitFor(() => edits().includes("✅ Compaction done: 120k → 30k tokens."), WAIT_MS, "result");
+      expect(callsOf("compact")).toEqual([{ sub: "compact", sid: SID, args: ["--instructions", "keep the plan"] }]);
+      expect(requests).toEqual([]);
+    });
+
+    test("a session with no terminal relay is compacted by rig", async () => {
+      await startWithRelay(false);
+      fake.pushUpdate(msg("/compact"));
+      await waitFor(() => edits().includes("✅ Compaction done: 120k → 30k tokens."), WAIT_MS, "result");
+      expect(callsOf("compact")).toEqual([{ sub: "compact", sid: SID, args: [] }]);
+      expect(requests).toEqual([]);
+    });
+
+    test("only the authorized user's /compact reaches the relay", async () => {
+      await startWithRelay();
+      fake.pushUpdate(topicMsg({ chatId: GROUP, threadId: TOPIC_ID, fromId: "999", text: "/compact" }));
+      await settle();
+      expect(requests).toEqual([]);
+      expect(callsOf("compact")).toEqual([]);
+      expect(shown()).not.toContain(en.compactQueued);
+    });
+  });
+
   test("/compact with instructions that only start like a window still compacts", async () => {
     await start();
     await enabled(SID);

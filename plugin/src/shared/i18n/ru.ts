@@ -131,6 +131,8 @@ export const ru: Messages = {
   autocompactInvalid: "Окно автокомпакта — положительное число токенов (120000, 333k, 1m) или auto.",
   autocompactDone: ({ window }) => `✅ Окно автокомпакта: ${window}`,
   compactDoneTokens: ({ before, after }) => `✅ Компакт выполнен: ${before} → ${after} токенов.`,
+  compactQueued: "🗜 /compact в очереди: терминал сессии введёт его, как только сессия освободится",
+  compactPending: "⏳ /compact уже ждёт, пока сессия освободится",
   compactFailed: ({ error }) => `⚠️ Компакт не выполнен: ${error}`,
   compactSkipped: ({ reason }) => `⚠️ Компакт пропущен: ${reason}`,
   renameRunning: "🏷 Переименовываю…",

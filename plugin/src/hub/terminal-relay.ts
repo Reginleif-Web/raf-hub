@@ -86,6 +86,28 @@ export class TerminalRelay {
     this.show(await this.request(session, { generation: frame.generation, revision: frame.revision, text: argument.slice(5) }));
   }
 
+  // Asks the session's relay to type a slash command (POST /command, names are the relay's allowlist) as soon as
+  // the session is idle at its prompt. "queued": the relay took it; "pending": one already waits; "none": the
+  // session has no relay descriptor. Any other answer throws.
+  async queueCommand(session: string, name: string): Promise<"queued" | "pending" | "none"> {
+    if (!/^[\w-]{1,128}$/.test(session) || !this.options.known(session)) throw new Error("Unknown session");
+    let text: string;
+    try { text = readFileSync(join(this.options.directory, `${session}.json`), "utf8"); } catch (e) { if (field(e, "code") === "ENOENT") return "none"; throw e; }
+    const record = descriptorSchema.parse(JSON.parse(text));
+    if (record.session !== session) throw new Error("Terminal identity changed; use /terminal");
+    const timers = this.options.timers ?? realTimers;
+    const abort = new AbortController();
+    const timer = timers.setTimer(() => abort.abort(), RIG_QUERY_LIMIT_MS);
+    try {
+      const result = await fetch(`http://127.0.0.1:${record.port}/command`, { method: "POST", signal: abort.signal,
+        headers: { authorization: `Bearer ${record.token}`, "content-type": "application/json" }, body: JSON.stringify({ name }) });
+      if (result.status === 202) return "queued";
+      const error = field(await result.json().catch(() => undefined), "error");
+      if (result.status === 409 && error === "command-pending") return "pending";
+      throw new Error(`Terminal command failed (${result.status}${typeof error === "string" ? `: ${error}` : ""})`);
+    } finally { timers.clearTimer(timer); }
+  }
+
   async press(data: string): Promise<string> {
     const match = /^t:([a-f0-9]{12}):(\w+)$/.exec(data);
     const frame = match ? this.frames.get(match[1]) : undefined;

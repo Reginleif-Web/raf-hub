@@ -31,6 +31,32 @@ export class TerminalState {
   }
 }
 
+// The slash commands a client may have typed into the session, by name: the allowlist of POST /command. Adding a
+// command is one line here. A name is never taken from the request text, only looked up in this table.
+export const COMMANDS = Object.freeze({ compact: '/compact' });
+
+// Claude Code's input box, as observed on live screens: a rule (a right-aligned title may sit in it), the input
+// line(s) starting with the ❯ pointer, a plain rule, then the footer. The footer of a running turn carries
+// "esc to interrupt" in every frame (all frames of a 20 s observation of a working session); an idle
+// session's footer does not. A dialog or menu replaces the box, or lists "Enter to select/confirm" / "Esc to
+// cancel" or numbered ❯ options under its rule, so it never reads as idle. Returns the kind and the input text:
+// the text is whatever the box shows, a typed draft or a grey prompt suggestion alike (the screen text cannot tell).
+const RULE = /^─{8,}(?:.*─)?$/;
+const PLAIN_RULE = /^─{20,}$/;
+const DIALOG = /Enter to (?:select|confirm)|Esc to cancel|Press Enter/;
+export function promptState(screen) {
+  const lines = screen.split('\n').map(line => line.trimEnd());
+  const bottom = lines.findLastIndex(line => PLAIN_RULE.test(line));
+  let top = -1;
+  for (let index = bottom - 1; bottom > 0 && index >= 0; index--) if (RULE.test(lines[index])) { top = index; break; }
+  if (top < 0 || bottom - top < 2 || !/^[❯>]/.test(lines[top + 1])) return { kind: 'none', input: '' };
+  const input = lines.slice(top + 1, bottom).join('\n').replace(/^[❯>]\s?/, '').trim();
+  const box = lines.slice(top).join('\n');
+  if (DIALOG.test(box) || /^[❯>]\s*\d+\.\s/.test(lines[top + 1])) return { kind: 'dialog', input };
+  if (/esc to interrupt/i.test(lines.slice(bottom + 1).join('\n'))) return { kind: 'busy', input };
+  return { kind: 'idle', input };
+}
+
 const normalized = text => text.replace(/[│┃]/g, ' ').replace(/\s+/g, ' ').trim();
 export function resolvedQuestion(screen, entries) {
   if (!screen.includes('Enter to select') || !screen.includes('Esc to cancel')) return false;

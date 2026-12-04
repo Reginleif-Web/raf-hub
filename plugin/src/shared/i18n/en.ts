@@ -142,6 +142,8 @@ export const en = {
   autocompactInvalid: "The autocompact window must be a positive token count (120000, 333k, 1m) or auto.",
   autocompactDone: ({ window }: { window: string }) => `✅ Autocompact window: ${window}`,
   compactDoneTokens: ({ before, after }: { before: string; after: string }) => `✅ Compaction done: ${before} → ${after} tokens.`,
+  compactQueued: "🗜 /compact is queued: the session's terminal types it once the session is idle",
+  compactPending: "⏳ A /compact is already waiting for the session to be idle",
   compactFailed: ({ error }: { error: string }) => `⚠️ Compaction failed: ${error}`,
   compactSkipped: ({ reason }: { reason: string }) => `⚠️ Compaction skipped: ${reason}`,
   renameRunning: "🏷 Renaming…",

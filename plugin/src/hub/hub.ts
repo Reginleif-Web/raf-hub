@@ -2067,6 +2067,7 @@ ${msg.text}`);
     if (hubCmd) {
       // The messages before the command reach the agent first.
       if (hubCmd.name !== "mode" && hubCmd.name !== "stop") await this.flushBatch(route.sessionId);
+      if (hubCmd.name === "compact" && !hubCmd.args && await this.compactInTerminal(route.sessionId)) return;
       if (route.action === "inactive" && hubCmd.name === "cleanup") {
         return this.toInactive(api, route.sessionId, [m]);
       }
@@ -2412,6 +2413,20 @@ ${msg.text}`);
     const pending = this.launches.get(sessionId);
     if (!pending) return false;
     this.keepInOrder(pending.held, h);
+    return true;
+  }
+
+  // A bare /compact of a session a terminal supervisor owns: the supervisor's relay types /compact into the session
+  // as soon as it is idle at its prompt, and the topic is told it is queued. False when no live supervisor owns the
+  // session (or its descriptor is gone): the command then goes to rig as for any other session.
+  private async compactInTerminal(sessionId: string): Promise<boolean> {
+    if (!this.terminals?.supervised(sessionId)) return false;
+    const msg = this.m();
+    try {
+      const result = await this.terminals.queueCommand(sessionId, "compact");
+      if (result === "none") return false;
+      this.notice(sessionId, result === "queued" ? msg.compactQueued : msg.compactPending, result === "queued" ? "info" : "warning");
+    } catch (error) { this.notice(sessionId, msg.compactFailed({ error: error instanceof Error ? error.message : String(error) }), "warning"); }
     return true;
   }
 

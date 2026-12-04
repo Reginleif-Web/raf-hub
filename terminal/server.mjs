@@ -9,6 +9,7 @@ import pty from 'node-pty';
 import headless from '@xterm/headless';
 import { TerminalState, MAX_TEXT, resolvedQuestion } from './state.mjs';
 import { ptyCommand } from './command.mjs';
+import { CommandQueue } from './queued-command.mjs';
 
 const { Terminal } = headless;
 // A viewport fits Claude's menus and remains readable as a Telegram document.
@@ -16,6 +17,8 @@ export const COLS = 100;
 export const ROWS = 35;
 // JSON can escape every input character as six bytes, plus the envelope.
 const MAX_REQUEST_BYTES = MAX_TEXT * 6 + 1024;
+// {"name":"<command>"} with room for a long allowlist name.
+const MAX_COMMAND_BYTES = 1024;
 // Same reverse-reading block as Rig's session transcript mode reader.
 const TRANSCRIPT_TAIL_BYTES = 1024 * 1024;
 // Same process-start observation window as Rig's detached-launch grace.
@@ -102,6 +105,7 @@ export async function startRelay(options) {
       if (pending === output) return;
     }
   };
+  const commands = new CommandQueue({ state, drain: drainOutput, running: () => status === 'running', clock: options.clock, ...options.commandLimits });
   const authorization = `Bearer ${token}`;
   const authorized = header => typeof header === 'string' && Buffer.byteLength(header) === Buffer.byteLength(authorization) && timingSafeEqual(Buffer.from(header), Buffer.from(authorization));
   const answer = (res, code, value) => { res.writeHead(code, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(value)); };
@@ -133,7 +137,19 @@ export async function startRelay(options) {
       } catch (error) { if (error.code !== 'ENOENT') console.error(`Terminal recovery probe: ${error.message}`); }
       finally { await handle?.close(); }
     }
-    return { session, ...current, status, exitCode, pid: child?.pid ?? null, recoveries };
+    return { session, ...current, status, exitCode, pid: child?.pid ?? null, recoveries, pendingCommand: commands.view() };
+  }
+  // The body of a small JSON request, or the answer to send instead.
+  async function readJson(req, res, limit) {
+    const chunks = [];
+    let length = 0;
+    for await (const chunk of req) {
+      length += chunk.length;
+      if (length > limit) { answer(res, 413, { error: 'input-too-large' }); return undefined; }
+      chunks.push(chunk);
+    }
+    try { return { value: JSON.parse(Buffer.concat(chunks).toString('utf8')) }; }
+    catch { answer(res, 400, { error: 'invalid-json' }); return undefined; }
   }
   const server = createServer(async (req, res) => {
     try {
@@ -146,6 +162,14 @@ export async function startRelay(options) {
         answer(res, 200, { ok: true });
         setImmediate(() => { void close(); });
         return;
+      }
+      if (req.method === 'POST' && req.url === '/command') {
+        const body = await readJson(req, res, MAX_COMMAND_BYTES);
+        if (!body) return;
+        const result = commands.request(body.value?.name);
+        // 400 a name outside the allowlist, 409 a command already waiting or an exited terminal.
+        if (!result.ok) return answer(res, result.error === 'unknown-command' ? 400 : 409, { error: result.error });
+        return answer(res, 202, { queued: true });
       }
       if (req.method !== 'POST' || req.url !== '/input') return answer(res, 404, { error: 'not-found' });
       const chunks = [];
@@ -167,6 +191,8 @@ export async function startRelay(options) {
   const close = async () => {
     if (closed) return;
     closed = true;
+    commands.drop('relay-closed');
+    commands.dispose();
     if (status !== 'exited' && child) {
       if (options.terminate) await options.terminate(child);
       else if (process.platform === 'win32') {
@@ -193,13 +219,14 @@ export async function startRelay(options) {
     const executable = ptyCommand(command, args);
     child = (options.spawn ?? pty.spawn)(executable.command, executable.args, { name: 'xterm-256color', cols: COLS, rows: ROWS, cwd, env, useConpty: true, useConptyDll: true });
     terminal.onData(data => child.write(data));
-    child.onData(data => { output = output.then(() => new Promise(resolve => terminal.write(data, resolve))); });
-    child.onExit(event => { status = 'exited'; exitCode = event.exitCode; });
+    // A waiting command looks at the screen after every chunk of output; the pump ends at once when none waits.
+    child.onData(data => { output = output.then(() => new Promise(resolve => terminal.write(data, resolve))).then(() => { void commands.pump(); }); });
+    child.onExit(event => { status = 'exited'; exitCode = event.exitCode; commands.drop('terminal-exited'); });
     status = 'running';
     const record = { schemaVersion: 1, session, generation, pid: process.pid, childPid: child.pid, port, token, cwd };
     const staged = `${file}.${generation}.tmp`;
     await fs.writeFile(staged, JSON.stringify(record), { mode: 0o600 });
     await fs.rename(staged, file);
-    return { port, token, generation, close, snapshot };
+    return { port, token, generation, close, snapshot, commands };
   } catch (error) { await close(); throw error; }
 }
