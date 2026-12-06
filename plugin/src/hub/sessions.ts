@@ -8,6 +8,8 @@ import { PLATFORM } from "../shared/platform.ts";
 
 const MAX_TOPIC_NAME = 128;
 const SEP = " · ";
+// How many renewals a topic can have passed through when a write follows them; far above any real chain.
+const MAX_RENEWAL_HOPS = 64;
 // A cswap profile folder: <number>-<email>.
 const CSWAP_PROFILE = /^(\d+)-/;
 
@@ -27,6 +29,8 @@ export type SessionRecord = {
   transcript?: string;
   launchedMode?: string;
   launchedModeOffset?: number;
+  // The session that took this one's topic when it was renewed; this one has no topic of its own any more.
+  renewedTo?: string;
 };
 
 const dataSchema: z.ZodType<Record<string, SessionRecord>> = z.record(
@@ -42,6 +46,7 @@ const dataSchema: z.ZodType<Record<string, SessionRecord>> = z.record(
     transcript: z.string().optional(),
     launchedMode: z.string().optional(),
     launchedModeOffset: z.number().optional(),
+    renewedTo: z.string().optional(),
   }),
 );
 
@@ -61,7 +66,7 @@ export function readSessionMode(file: string, sessionId: string): boolean | unde
   }
 }
 
-// sessionId → topic. Only the hub writes it; a session keeps its topic forever.
+// sessionId → topic. Only the hub writes it; a session keeps its topic until a renewed session takes it over.
 export class SessionStore {
   private data: Record<string, SessionRecord> = {};
 
@@ -85,9 +90,34 @@ export class SessionStore {
     return this.data[sessionId];
   }
 
+  // A renewed session never owns a topic, even if a stale record still names one.
   findByTopic(topicId: number): string | undefined {
-    for (const [id, rec] of Object.entries(this.data)) if (rec.topicId === topicId) return id;
+    for (const [id, rec] of Object.entries(this.data)) if (rec.topicId === topicId && rec.renewedTo === undefined) return id;
     return undefined;
+  }
+
+  // The session whose topic this session writes to: itself, or, after a renewal, the session that took its topic
+  // (through every later renewal). Bounded so a corrupt file with a loop cannot hang the hub.
+  topicHolder(sessionId: string): string {
+    let id = sessionId;
+    for (let hops = 0; hops < MAX_RENEWAL_HOPS; hops++) {
+      const next = this.data[id]?.renewedTo;
+      if (next === undefined || !this.data[next]) return id;
+      id = next;
+    }
+    return sessionId;
+  }
+
+  // A renewal: `toId` takes the topic of `fromId` and `fromId` loses it, in one write. `fallback` is the record
+  // `toId` gets when it has none yet; an existing one keeps its own title, mode and place.
+  moveTopic(fromId: string, toId: string, fallback: SessionRecord): void {
+    const from = this.data[fromId];
+    if (!from || from.topicId === undefined || fromId === toId) return;
+    const { topicId, ...rest } = from;
+    const to = this.data[toId] ?? fallback;
+    this.data[toId] = { ...to, topicId, project: from.project, title: to.title || from.title };
+    this.data[fromId] = { ...rest, renewedTo: toId };
+    this.save();
   }
 
   set(sessionId: string, rec: SessionRecord): void {

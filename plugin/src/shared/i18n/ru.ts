@@ -40,6 +40,7 @@ export const ru: Messages = {
   modeAlready: ({ mode }) => `Режим уже ${mode}`,
   modeUnknown: "режим неизвестен",
   modeCurrent: ({ mode }) => `Текущий режим: ${mode}`,
+  sessionRenewed: ({ id }) => `🔄 Сессия обновлена: этот топик теперь принадлежит сессии ${id}`,
   modeLastKnown: ({ mode }) => `Последний известный режим: ${mode}`,
   telegramRejected: ({ reason }) => `⚠️ Telegram не принял сообщение: ${reason}. Текст в hub.log.`,
   pendingDelivery: ({ count }) => `⏳ Ожидают доставки: ${count}. Сообщения сохранены до следующего запуска`,

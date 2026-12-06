@@ -334,6 +334,151 @@ describe("enable", () => {
   });
 });
 
+describe("session renewal", () => {
+  const OLD = "11111111-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const NEW = "22222222-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const renewedHello = (extra: object = {}, windowKey = `win-${NEW}`) => ({ ...hello(NEW, windowKey), entrypoint: "cli", successorOf: OLD, ...extra });
+  const store = () => new SessionStore(join(dir, "sessions.json"));
+  const renewalLine = () => en.sessionRenewed({ id: NEW.slice(0, 8) });
+  const refusal = () => log.lines.filter(l => l.includes(`session ${NEW} claims to renew ${OLD}`));
+
+  test("a valid successor takes the topic in one update and the topic gets one line", async () => {
+    await startHub();
+    await enabled(OLD, "Stage three");
+    const c = await connect(renewedHello());
+    await waitFor(() => fake.texts().some(p => p.text === renewalLine()), 3000, "the renewal line");
+    expect(fake.callsOf("createForumTopic").length).toBe(1);
+    expect(fake.texts().filter(p => p.text === renewalLine())).toEqual([expect.objectContaining({ message_thread_id: 100 })]);
+    expect(store().get(NEW)).toMatchObject({ topicId: 100, title: "Stage three", project: projectName(CWD), enabled: true, cwd: CWD, account: "2" });
+    const old = store().get(OLD);
+    expect(old?.topicId).toBeUndefined();
+    expect(old?.renewedTo).toBe(NEW);
+    expect(c.messages.filter(m => m.type === "state").at(-1)?.enabled).toBe(true);
+  });
+
+  test("a successor that is not an interactive window gets a record with the predecessor's mode", async () => {
+    await startHub();
+    await enabled(OLD, "T");
+    await connect(renewedHello({ entrypoint: undefined }));
+    await waitFor(() => fake.texts().some(p => p.text === renewalLine()), 3000, "the renewal line");
+    expect(store().get(NEW)).toMatchObject({ topicId: 100, enabled: true });
+  });
+
+  test("everything that looks up by topic reaches the new session, never the old one", async () => {
+    await startHub();
+    const old = await enabled(OLD, "T");
+    const fresh = await connect(renewedHello());
+    await waitFor(() => fake.texts().some(p => p.text === renewalLine()), 3000, "the renewal line");
+    expect(store().findByTopic(100)).toBe(NEW);
+    fake.pushUpdate(topicMsg({ chatId: GROUP, threadId: 100, fromId: ME, text: "to the new one" }));
+    await fresh.next("inbound", m => String(m.content).includes("to the new one"));
+    expect(old.messages.some(m => m.type === "inbound" && String(m.content).includes("to the new one"))).toBe(false);
+  });
+
+  test("the old session's last text lands in the same topic and makes no new one; its tg_enable makes none either", async () => {
+    await startHub();
+    const old = await enabled(OLD, "T");
+    await connect(renewedHello());
+    await waitFor(() => fake.texts().some(p => p.text === renewalLine()), 3000, "the renewal line");
+    old.send({ type: "send", id: "late", text: "last words", notify: false });
+    await waitFor(() => fake.texts().some(p => p.text.includes("last words")), 3000, "the old session's text");
+    expect(fake.texts().find(p => p.text.includes("last words"))).toMatchObject({ message_thread_id: 100 });
+    const res = await req(old, { op: "enable", title: "T" });
+    expect(res.result).toMatchObject({ created: false });
+    expect(fake.callsOf("createForumTopic").length).toBe(1);
+    expect(store().get(OLD)?.topicId).toBeUndefined();
+  });
+
+  test("a second hello of the new session changes nothing and posts nothing more", async () => {
+    await startHub();
+    await enabled(OLD, "T");
+    await connect(renewedHello());
+    await waitFor(() => fake.texts().some(p => p.text === renewalLine()), 3000, "the renewal line");
+    const before = readFileSync(join(dir, "sessions.json"), "utf8");
+    await connect(renewedHello({}, "win-again"));
+    await settle();
+    expect(readFileSync(join(dir, "sessions.json"), "utf8")).toBe(before);
+    expect(fake.texts().filter(p => p.text === renewalLine()).length).toBe(1);
+    expect(fake.callsOf("createForumTopic").length).toBe(1);
+  });
+
+  test("another directory: the claim is refused and logged, the session gets a topic of its own", async () => {
+    await startHub();
+    await enabled(OLD, "T");
+    const c = await connect(renewedHello({ cwd: "C:\\elsewhere" }));
+    expect(refusal().some(l => l.includes("C:\\elsewhere"))).toBe(true);
+    expect(store().get(OLD)).toMatchObject({ topicId: 100 });
+    expect(store().get(OLD)?.renewedTo).toBeUndefined();
+    expect(store().get(NEW)?.topicId).toBeUndefined();
+    const res = await req(c, { op: "enable", title: "Own" });
+    expect(res.result).toMatchObject({ created: true });
+    expect(fake.callsOf("createForumTopic").length).toBe(2);
+    expect(store().get(NEW)?.topicId).toBe(101);
+    expect(fake.texts().some(p => p.text === renewalLine())).toBe(false);
+  });
+
+  test("the same directory written another way is accepted", async () => {
+    await startHub();
+    await enabled(OLD, "T");
+    await connect(renewedHello({ cwd: `${CWD}${PLATFORM.windows ? "\\" : "/"}` }));
+    await waitFor(() => fake.texts().some(p => p.text === renewalLine()), 3000, "the renewal line");
+    expect(store().get(NEW)?.topicId).toBe(100);
+  });
+
+  test("an unknown predecessor: refused and logged, a new topic", async () => {
+    await startHub();
+    const c = await connect(renewedHello());
+    expect(refusal().some(l => l.includes("not known"))).toBe(true);
+    const res = await req(c, { op: "enable", title: "Own" });
+    expect(res.result).toMatchObject({ created: true });
+    expect(fake.callsOf("createForumTopic").length).toBe(1);
+  });
+
+  test("a predecessor without a topic: refused and logged, a new topic", async () => {
+    await startHub();
+    await connect(cliHello(OLD));
+    expect(store().get(OLD)?.topicId).toBeUndefined();
+    const c = await connect(renewedHello());
+    expect(refusal().some(l => l.includes("has no topic"))).toBe(true);
+    const res = await req(c, { op: "enable", title: "Own" });
+    expect(res.result).toMatchObject({ created: true });
+    expect(store().get(OLD)?.renewedTo).toBeUndefined();
+  });
+
+  test("a predecessor whose topic already went to another successor gives nothing to a second claim", async () => {
+    await startHub();
+    await enabled(OLD, "T");
+    await connect(renewedHello());
+    await waitFor(() => fake.texts().some(p => p.text === renewalLine()), 3000, "the renewal line");
+    const other = "33333333-cccc-4ccc-8ccc-cccccccccccc";
+    await connect({ ...renewedHello(), sessionId: other, windowKey: "win-other" });
+    expect(log.lines.some(l => l.includes(`session ${other} claims to renew ${OLD}`) && l.includes("has no topic"))).toBe(true);
+    expect(store().findByTopic(100)).toBe(NEW);
+  });
+
+  test("a hello without the field (an older plugin) works as before", async () => {
+    await startHub();
+    const c = await connect(cliHello("plain"));
+    expect(c.messages.filter(m => m.type === "state").at(-1)?.enabled).toBe(true);
+    expect(store().get("plain")?.renewedTo).toBeUndefined();
+    expect(log.lines.some(l => l.includes("claims to renew"))).toBe(false);
+  });
+
+  test("a renewed session renewed again passes the topic on and the first one still writes to it", async () => {
+    await startHub();
+    const first = await enabled(OLD, "T");
+    await connect(renewedHello());
+    await waitFor(() => fake.texts().some(p => p.text === renewalLine()), 3000, "the first renewal line");
+    const third = "44444444-dddd-4ddd-8ddd-dddddddddddd";
+    await connect({ ...cliHello(third, {}, "win-third"), successorOf: NEW });
+    await waitFor(() => store().get(third)?.topicId === 100, 3000, "the second move");
+    expect(store().findByTopic(100)).toBe(third);
+    first.send({ type: "send", id: "late", text: "from the first", notify: false });
+    await waitFor(() => fake.texts().some(p => p.text.includes("from the first")), 3000, "the first session's text");
+    expect(fake.callsOf("createForumTopic").length).toBe(1);
+  });
+});
+
 // A window started from the terminal CLI (CLAUDE_CODE_ENTRYPOINT "cli") says so in hello.
 const cliHello = (sessionId: string, extra: object = {}, windowKey = `win-${sessionId}`) => ({ ...hello(sessionId, windowKey), entrypoint: "cli", ...extra });
 const STORE_FILE = () => join(dir, "sessions.json");

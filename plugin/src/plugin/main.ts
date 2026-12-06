@@ -75,6 +75,7 @@ const core = sessionId
       configDir,
       // "cli" when the window runs in the terminal; the hub turns the mode on for it.
       entrypoint: process.env.CLAUDE_CODE_ENTRYPOINT,
+      successorOf: process.env.RAF_SUCCESSOR_OF || undefined,
       windowKey,
       port: hubPort(),
       spoolDir: paths().spoolDir,

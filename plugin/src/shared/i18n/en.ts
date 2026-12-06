@@ -43,6 +43,7 @@ export const en = {
   modeAlready: ({ mode }: { mode: string }) => `Mode is already ${mode}`,
   modeUnknown: "mode unknown",
   modeCurrent: ({ mode }: { mode: string }) => `Current mode: ${mode}`,
+  sessionRenewed: ({ id }: { id: string }) => `🔄 The session was renewed: this topic now belongs to session ${id}`,
   modeLastKnown: ({ mode }: { mode: string }) => `Last known mode: ${mode}`,
   telegramRejected: ({ reason }: { reason: string }) => `⚠️ Telegram did not accept the message: ${reason}. The text is in hub.log.`,
   pendingDelivery: ({ count }: { count: number }) => `⏳ Waiting for delivery: ${count}. The messages are kept until the next start`,

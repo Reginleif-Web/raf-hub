@@ -210,6 +210,14 @@ This rule does not change the sound of the agent's text or of the end of its tur
 - `/cleanup` — call `rig session cleanup`: compact, remove accumulated skill attachments and end the session. Rig requires the context to shrink; otherwise it stops nothing and leaves the transcript untouched. Rig saves the backup and performs the transcript edit. The next start uses the same id, topic and history. Messages received during cleanup are held in order and then follow the usual delivery/autolaunch path. See `docs/superpowers/specs/cleanup-design.md`.
 
 All six session actions run asynchronously. While rig reports `session-waiting`, the topic shows that it is waiting for the turn to end. Rig's failure message is shown verbatim; a missing window module also tells you to restart the session. There is no fallback to a hub module or hub process-kill code.
+
+**Topic inheritance on renewal.** A session that rig starts to replace another one (`raf session renew`) has
+`RAF_SUCCESSOR_OF=<old session id>` in its environment. The plugin passes it in `hello` (`successorOf`). When the old
+session is known, has a topic, and ran in the same directory, the new session takes that topic in one store update (the
+old record loses it and keeps `renewedTo`), and the topic gets one line that the session was renewed. Otherwise the
+claim is logged with the reason and the session gets a topic as usual. Topic messages, `/terminal`, `/compact` and
+`/stop` then reach the new session; the old session's last text still lands in the same topic, and it never makes a new
+one. Older plugins send no `successorOf` and work as before.
 - `/pwsh <command>` — run a command in the session folder in PowerShell, `/cmd <command>` — in cmd (one
   line), `/bash <command>` — in Git Bash. This does not need the session window. The hub only passes the command to
   `rig exec` (rig 0.7.1 or newer), which runs it, so the old runner and the `exec.bash` setting are gone. The environment is the same as in a new

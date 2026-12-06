@@ -155,12 +155,13 @@ function sent() {
   return fake.texts().map(p => ({ text: p.text, silent: p.disable_notification, topic: p.message_thread_id }));
 }
 
-function makeCore(sessionId = SID, entrypoint?: string) {
+function makeCore(sessionId = SID, entrypoint?: string, successorOf?: string) {
   core = new PluginCore({
     sessionId,
     cwd: CWD,
     configDir,
     ...(entrypoint ? { entrypoint } : {}),
+    ...(successorOf ? { successorOf } : {}),
     windowKey: "pipe-1",
     port,
     spoolDir,
@@ -259,6 +260,13 @@ describe("PluginCore", () => {
     await waitFor(() => sent().length === 1, 5000, "the text");
     expect(fake.callsOf("createForumTopic")).toEqual([{ chat_id: GROUP, name: "demo-app · \u0421\u0442\u0430\u0440\u043e\u0435 \u0438\u043c\u044f" }]);
     expect(sent()).toEqual([{ text: "\u0413\u043e\u0442\u043e\u0432\u043e", silent: false, topic: 100 }]);
+  });
+
+  test("the successor id of the plugin's environment reaches the hub in hello", async () => {
+    makeCore(SID, "cli", "predecessor-id");
+    await waitFor(() => hub.isConnected(SID), 3000, "plugin connected");
+    await flushed();
+    expect(hubLog.lines.some(l => l.includes(`session ${SID} claims to renew predecessor-id`))).toBe(true);
   });
 
   test("a session started by an SDK entrypoint stays off and gets no topic", async () => {

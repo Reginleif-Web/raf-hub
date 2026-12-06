@@ -103,6 +103,8 @@ const MAX_PREVIEW_CHARS = 1500;
 // Permission prompts the hub remembers for the buttons under them.
 const MAX_PERMISSIONS = 200;
 const PERMISSION_KEY_CHARS = 8;
+// The first block of a session's UUID names it in the topic's renewal line.
+const SHORT_ID_CHARS = 8;
 // A subagent card is edited at most this often; versions in between are skipped.
 const CARD_EDIT_MS = 5000;
 // Edits of all cards together go at most this often. Telegram lets a group
@@ -1035,6 +1037,10 @@ ${msg.text}`);
   private async enable(sessionId: string, cwd: string, account: string | undefined, title: string): Promise<EnableResult> {
     const api = this.requireApi();
     const groupId = this.requireGroup();
+    // A renewed session has no topic of its own: it shows the one its successor took, and never makes another.
+    const holder = this.store.topicHolder(sessionId);
+    const held = holder === sessionId ? undefined : this.store.get(holder);
+    if (held) return { topicTitle: topicName(held.project, held.title, this.m()), created: false };
     const existing = this.store.get(sessionId);
     if (existing) {
       if (title && existing.title !== title) await this.renameTopic(api, groupId, sessionId, existing, title);
@@ -1086,7 +1092,7 @@ ${msg.text}`);
   }
 
   // Every attachment applies the same window default to its session; topics remain lazy until the first text.
-  private attachSession(ws: WS, msg: { sessionId: string; cwd: string; configDir?: string; entrypoint?: string; title?: string }): void {
+  private attachSession(ws: WS, msg: { sessionId: string; cwd: string; configDir?: string; entrypoint?: string; title?: string; successorOf?: string }): void {
     const account = accountOf(msg.configDir, this.opts.platform ?? PLATFORM) ?? ws.data.account;
     const entrypoint = msg.entrypoint ?? ws.data.entrypoint;
     const transcript = this.transcriptOf(msg.sessionId);
@@ -1097,9 +1103,35 @@ ${msg.text}`);
     if (left && left !== msg.sessionId) this.releaseSession(left);
     this.applyDefaultMode({ sessionId: msg.sessionId, cwd: msg.cwd, entrypoint, title: msg.title });
     this.store.setWhere(msg.sessionId, msg.cwd, account);
+    if (msg.successorOf) this.inheritTopic(msg.sessionId, msg.successorOf, msg.cwd, account, msg.title);
     const title = msg.title;
     if (title) this.spawn(this.chain(msg.sessionId, () => this.retitle(msg.sessionId, title)));
     this.pushState(msg.sessionId);
+  }
+
+  // Session renewal: a session started with RAF_SUCCESSOR_OF takes the topic of the session it renews, so the
+  // conversation goes on in the same topic. Accepted only for a known predecessor that has a topic and ran in the
+  // same directory; any other claim is logged and the session gets a topic as usual. Done when the window says
+  // hello, before the session writes anything, so the topic is never made twice; asking again changes nothing,
+  // because the session then has the topic already.
+  private inheritTopic(sessionId: string, predecessorId: string, cwd: string, account: string | undefined, title: string | undefined): void {
+    if (this.store.get(sessionId)?.topicId !== undefined) return;
+    const refuse = (reason: string): void => this.log.warn(`session ${sessionId} claims to renew ${predecessorId}, but ${reason}; it gets a topic of its own`);
+    const pred = this.store.get(predecessorId);
+    if (predecessorId === sessionId) return refuse("that is itself");
+    if (!pred) return refuse("that session is not known");
+    if (pred.topicId === undefined) return refuse("that session has no topic");
+    if (!pred.cwd || !(this.opts.platform ?? PLATFORM).samePath(pred.cwd, cwd)) return refuse(`it runs in ${cwd}, not in ${pred.cwd ?? "an unknown directory"}`);
+    this.store.moveTopic(predecessorId, sessionId, {
+      title: title ?? "",
+      project: pred.project,
+      enabled: pred.enabled,
+      ...(pred.disabledByUser ? { disabledByUser: true } : {}),
+      cwd,
+      ...(account ? { account } : {}),
+    });
+    this.log.info(`session ${sessionId} renews ${predecessorId}: topic ${pred.topicId} moved to it`);
+    this.enqueue(sessionId, `renewed-${predecessorId}`, this.m().sessionRenewed({ id: sessionId.slice(0, SHORT_ID_CHARS) }), false, false);
   }
 
   // A terminal window is on by default; a record the user turned off stays off.
@@ -1910,7 +1942,9 @@ ${msg.text}`);
     }
   }
 
-  private async sendToTopic<T>(api: TelegramApi, groupId: string, sessionId: string, send: (threadId: number) => Promise<T>): Promise<T> {
+  private async sendToTopic<T>(api: TelegramApi, groupId: string, session: string, send: (threadId: number) => Promise<T>): Promise<T> {
+    // A renewed session that still writes (its last turn) writes into the topic its successor took, never into a new one.
+    const sessionId = this.store.topicHolder(session);
     const rec = this.store.get(sessionId);
     if (!rec) throw new Error(`session ${sessionId} has no topic`);
     // A session with no topic yet gets one at its first message. The chain makes concurrent first messages share it.

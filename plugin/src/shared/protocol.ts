@@ -37,7 +37,9 @@ export type EnableResult = { topicTitle: string; created: boolean };
 // plugin sends seen, so a reaction put on a message will come off.
 export type PluginToHub =
   // entrypoint: CLAUDE_CODE_ENTRYPOINT ("cli" for the terminal, absent or other for SDK runs); title: the session's title now.
-  | { type: "hello"; v: number; windowKey: string; sessionId: string; cwd: string; configDir?: string; busy?: boolean; reportsSeen?: boolean; entrypoint?: string; title?: string }
+  // successorOf: RAF_SUCCESSOR_OF, the id of the session this one renews (older plugins omit it); the hub may hand
+  // that session's topic over.
+  | { type: "hello"; v: number; windowKey: string; sessionId: string; cwd: string; configDir?: string; busy?: boolean; reportsSeen?: boolean; entrypoint?: string; title?: string; successorOf?: string }
   | { type: "session"; sessionId: string; cwd: string; configDir?: string; entrypoint?: string; title?: string }
   | ({ type: "req"; id: string } & HubRequest)
   // sessionId: the session the text was written in (older plugins omit it;

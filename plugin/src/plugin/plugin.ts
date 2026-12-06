@@ -85,6 +85,8 @@ export type PluginOptions = {
   configDir: string;
   // CLAUDE_CODE_ENTRYPOINT: "cli" for a terminal window (sent in hello).
   entrypoint?: string;
+  // RAF_SUCCESSOR_OF: the session this window's session renews; the hub hands that session's topic over.
+  successorOf?: string;
   windowKey: string;
   port: number;
   // Where text the hub never acked goes when the window closes.
@@ -196,13 +198,19 @@ export class PluginCore {
     this.transcriptPath = transcriptPathFor(opts.sessionId, opts.cwd, opts.configDir);
     this.client = new HubClient({
       port: opts.port,
-      hello: () => ({ type: "hello", v: PROTOCOL_VERSION, windowKey: opts.windowKey, sessionId: this.sessionId, cwd: this.cwd, configDir: opts.configDir, busy: this.busy, reportsSeen: true, entrypoint: opts.entrypoint, title: effectiveTitle(this.titles) }),
+      hello: () => ({ type: "hello", v: PROTOCOL_VERSION, windowKey: opts.windowKey, sessionId: this.sessionId, cwd: this.cwd, configDir: opts.configDir, busy: this.busy, reportsSeen: true, entrypoint: opts.entrypoint, title: effectiveTitle(this.titles), ...this.successorField() }),
       spawnHub: opts.spawnHub,
       serviceManaged: opts.serviceManaged,
       onMessage: m => this.onHubMessage(m),
       timers: this.timers,
       log: opts.log,
     });
+  }
+
+  // Only the session the window started with renews another; after a switch (/clear, resume) the window runs another one.
+  private successorField(): { successorOf?: string } {
+    const of = this.opts.successorOf;
+    return of && this.sessionId === this.opts.sessionId ? { successorOf: of } : {};
   }
 
   start(): void {
