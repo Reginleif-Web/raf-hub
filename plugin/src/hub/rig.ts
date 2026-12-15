@@ -69,7 +69,7 @@ export type RigProgress = (line: string) => void;
 export type RigQueryOptions = { stdin?: string; limit?: number; progress?: RigProgress };
 export type FeatureState = { kind: "missing" } | { kind: "loading" } | { kind: "ready"; features: RigFeature[] } | { kind: "failed"; error: RigError };
 export type MachineCommand = { name: "rig"; args: string };
-export type RigAction = { kind: "features" } | { kind: "status" } | { kind: "mutate"; args: string[]; confirm: boolean };
+export type RigAction = { kind: "features" } | { kind: "status" } | { kind: "engineer"; provider?: "claude" | "codex" } | { kind: "mutate"; args: string[]; confirm: boolean };
 
 export function rigErrorText(error: RigError, m: Messages): string {
   switch (error.kind) {
@@ -101,6 +101,11 @@ export function rigErrorObject(stdout: string): { code: string; message: string 
 // The usage replies are already texts: the caller passes the catalog it is answering in.
 export function rigAction(command: MachineCommand, m: Messages): RigResult<RigAction, string> {
   const args = command.args.trim().split(/\s+/).filter(Boolean);
+  if (args[0] === "engineer") {
+    if (args.length === 1) return { ok: true, value: { kind: "engineer" } };
+    if (args.length === 2 && (args[1] === "claude" || args[1] === "codex")) return { ok: true, value: { kind: "engineer", provider: args[1] } };
+    return { ok: false, error: m.engineerUsage };
+  }
   if (args[0] === "feature") {
     if (args.length === 1) return { ok: true, value: { kind: "features" } };
     const [, name, action] = args;
@@ -239,6 +244,10 @@ export class Rig {
   }
 
   status(): Promise<RigResult<RigStatus>> { return this.query(["status"], statusSchema); }
+
+  engineer(provider?: "claude" | "codex"): Promise<RigResult<{ version: number; provider: "claude" | "codex" }>> {
+    return this.query(["engineer", ...(provider ? [provider] : [])], z.object({ version: z.literal(1), provider: z.enum(["claude", "codex"]) }));
+  }
 
   private async sessionQuery<T>(sessionId: string, args: string[], schema: z.ZodType<T>, onProgress?: (state: SessionProgress) => void): Promise<RigResult<T>> {
     if (!SESSION_ID.test(sessionId)) return { ok: false, error: { kind: "badSession" } };

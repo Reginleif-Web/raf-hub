@@ -19,6 +19,14 @@ const CSWAP_PROFILE = /^(\d+)-/;
 // transcript: its transcript file, as Claude Code's hook named it.
 // launchedMode and launchedModeOffset: the mode and transcript size at the last mode-specific launch.
 export type SessionRecord = {
+  codexThreadId?: string;
+  codexContextImported?: boolean;
+  codexClaudeHistoryHash?: string;
+  claudeHandoffPending?: boolean;
+  codexCheckpoint?: CodexCheckpoint;
+  // Keep idempotency keys even after later messages complete: replay must never execute an older input again.
+  codexCheckpoints?: Record<string, CodexCheckpoint>;
+  codexHistory?: { role: "user" | "assistant"; text: string }[];
   topicId?: number;
   title: string;
   project: string;
@@ -33,9 +41,19 @@ export type SessionRecord = {
   renewedTo?: string;
 };
 
+export type CodexCheckpoint = { key: string; text: string; state: "pending" | "complete"; answer?: string };
+const codexCheckpointSchema = z.object({ key: z.string(), text: z.string(), state: z.enum(["pending", "complete"]), answer: z.string().optional() });
+
 const dataSchema: z.ZodType<Record<string, SessionRecord>> = z.record(
   z.string(),
   z.object({
+    codexThreadId: z.string().optional(),
+    codexContextImported: z.boolean().optional(),
+    codexClaudeHistoryHash: z.string().optional(),
+    claudeHandoffPending: z.boolean().optional(),
+    codexCheckpoint: codexCheckpointSchema.optional(),
+    codexCheckpoints: z.record(z.string(), codexCheckpointSchema).optional(),
+    codexHistory: z.array(z.object({role: z.enum(["user", "assistant"]), text: z.string()})).optional(),
     topicId: z.number().optional(),
     title: z.string(),
     project: z.string(),
@@ -88,6 +106,14 @@ export class SessionStore {
 
   get(sessionId: string): SessionRecord | undefined {
     return this.data[sessionId];
+  }
+
+  // Persistence succeeds before in-memory state becomes visible to a model dispatch.
+  patch(sessionId: string, fields: Partial<SessionRecord>): void {
+    const previous = this.data[sessionId];
+    if (!previous) throw new Error(`Unknown session: ${sessionId}`);
+    this.data[sessionId] = { ...previous, ...fields };
+    try { this.save(); } catch (error) { this.data[sessionId] = previous; throw error; }
   }
 
   // A renewed session never owns a topic, even if a stale record still names one.

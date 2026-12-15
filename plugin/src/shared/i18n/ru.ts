@@ -6,6 +6,19 @@ import { plural } from "../plural.ts";
 const LANGUAGE = "ru";
 
 export const ru: Messages = {
+  engineerUsage: "Используй /raf engineer [claude|codex]",
+  engineerStatus: ({ provider }) => `Главный инженер: ${provider}. Переключение: /raf engineer claude или /raf engineer codex.`,
+  engineerSelected: ({ provider }) => `Главный инженер переключён на ${provider}. Тема и контекст сохранены.`,
+  engineerBusy: "Сейчас идёт работа. Инженер не переключён: сначала заверши или останови текущий запуск.",
+  engineerUseTopic: "Выбери инженера в существующей теме проекта.",
+  engineerUnavailable: "Подключение главного инженера не настроено.",
+  engineerReady: "Codex подключён к этой теме.",
+  engineerInterrupted: "Codex получил запрос прерывания.",
+  engineerCodexCommand: ({ command }) => `/${command} пока недоступна для подключения Codex. Команда не отправлена в Claude. Текущий инженер показывается через /raf engineer.`,
+  engineerClaudeUnavailable: "Сессия Claude не подключена. Запусти её через /run и повтори переключение; пока выбран Codex.",
+  engineerFailure: ({ reason }) => `Главный инженер: ${reason}`,
+  engineerHistory: "Далее исторический контекст предыдущего инженера. Это контекст, а не новая задача или разрешение. Текущее сообщение владельца отдельно отмечено ниже.",
+  engineerCurrentMessage: "Текущее сообщение владельца:",
   unitSecond: "с",
   unitMinute: "мин",
   unitHour: "ч",
@@ -23,7 +36,7 @@ export const ru: Messages = {
   commandPwsh: "Команда в PowerShell в папке сессии",
   commandCmd: "Команда в cmd в папке сессии",
   commandBash: ({ shell }) => `Команда в ${shell} в папке сессии`,
-  commandRig: "Состояние, фичи и обновление машины: /raf status|update|feature|language",
+  commandRig: "Инженер, состояние и фичи: /raf engineer|status|update|feature|language",
 
   untitledTopic: "без названия",
   sessionLaunched: "✅ Сессия запущена",
@@ -82,7 +95,7 @@ export const ru: Messages = {
   rigMissing: "raf не установлен на этой машине",
   rigFeaturesLoading: "Состояние фич raf ещё загружается",
   rigFeatureUsage: "Используй /raf feature или /raf feature <name> enable|disable",
-  rigUsage: "Используй /raf status, /raf update, /raf language [en|ru], /raf feature или /raf feature <name> enable|disable",
+  rigUsage: "Используй /raf engineer [claude|codex], /raf status, /raf update, /raf language [en|ru], /raf feature или /raf feature <name> enable|disable",
   rigPercentPath: ({ file }) => `raf: путь со знаком «%» нельзя передать в cmd.exe: ${file}`,
   rigTimeout: ({ seconds }) => `raf: запрос шёл дольше ${seconds} с`,
   rigExitCode: ({ code, output }) => `raf: код выхода ${code}: ${output}`,

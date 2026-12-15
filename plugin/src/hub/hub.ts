@@ -64,6 +64,8 @@ import { RigEvents, RIG_POLL_MS } from "./rig-events.ts";
 import { hubCommit, RigLifecycle, startedCommit } from "./rig-lifecycle.ts";
 import { TerminalRelay } from "./terminal-relay.ts";
 import { TerminalInbox, transcriptMessageIds } from "./terminal-inbox.ts";
+import { EngineerRouter } from "./engineer-router.ts";
+import { CodexConversation, type CodexOwnerRequest } from "./codex-conversation.ts";
 
 // The queue id prefix of the start notice, "starting the session".
 const LAUNCH_NOTICE = "launch-";
@@ -199,6 +201,7 @@ type EndingResult = "ended" | "failed" | "not-running";
 type AnswerGroup = { api: TelegramApi; poll: Poll; index: number; messages: Message[]; parts: string[]; deadline: number; timer: ReturnType<typeof setTimeout> };
 type Batch = { api: TelegramApi; messages: Message[]; quietTimer: ReturnType<typeof setTimeout>; maxTimer: ReturnType<typeof setTimeout> };
 export type HubOptions = {
+  engineerRouter?: Pick<EngineerRouter, "provider" | "prepare" | "run" | "handoff" | "busy" | "close" | "disconnect" | "interrupt">;
   port: number;
   sessionsFile: string;
   outboxFile: string;
@@ -414,11 +417,28 @@ export class Hub {
   private timers: Timers;
   private terminals?: TerminalRelay;
   private terminalInbox?: TerminalInbox;
+  private engineers?: Pick<EngineerRouter, "provider" | "prepare" | "run" | "handoff" | "busy" | "close" | "disconnect" | "interrupt">;
+  private engineerSwitch = false;
+  private engineerSwitchDone?: Promise<void>;
+  private codexRunning = new Set<string>();
+  private codexApprovals = new Map<string, { sessionId: string; answer: (decision: "allow" | "deny") => void }>();
 
   constructor(private opts: HubOptions) {
     this.timers = opts.timers ?? realTimers;
     this.store = new SessionStore(opts.sessionsFile);
     this.log = opts.log;
+    this.engineers = opts.engineerRouter ?? (opts.rigDir ? new EngineerRouter({
+      rigDir: opts.rigDir,
+      sessions: { get: id => this.store.get(id), patch: (id, fields) => this.store.patch(id, fields) },
+      createConversation: options => new CodexConversation({ ...options, timers: this.timers }),
+      onApproval: (id, request) => this.codexApproval(id, request),
+      onQuestion: async (id, request) => {
+        const questions = z.array(z.object({ id: z.string(), header: z.string(), question: z.string(), options: z.array(z.object({ label: z.string(), description: z.string() })) })).parse(request.params.questions);
+        const answer = await this.askQuestion(id, questions.map(q => ({ ...q, multiSelect: false })), request.signal);
+        if (answer.decision !== "allow") return {};
+        return Object.fromEntries(questions.map(q => [q.id, { answers: [answer.answers[q.question] ?? ""] }]));
+      },
+    }) : undefined);
     if (opts.rigDir) this.terminals = new TerminalRelay({ directory: join(opts.rigDir, "terminals"),
       known: sid => Boolean(this.store.get(sid)), watch: sid => this.store.get(sid)?.enabled === true, connected: sid => this.isConnected(sid),
       show: (sid, text, entities, buttons, generation) => this.upsertCard(sid, `terminal-${sid}-${generation}`, text, entities, true, buttons, true, undefined, "action"),
@@ -554,6 +574,7 @@ export class Hub {
     }, this.opts.spoolScanMs ?? SPOOL_SCAN_MS);
     this.typingTimer = this.timers.setRepeat(() => {
       for (const ws of this.conns) if (ws.data.busy) this.showTyping(ws);
+      for (const id of this.codexRunning) this.showSessionTyping(id);
     }, this.opts.typingEveryMs ?? TYPING_EVERY_MS);
     // Before armIdle: commands still running keep the hub up.
     this.execs?.start();
@@ -570,6 +591,7 @@ export class Hub {
   async stop(): Promise<void> {
     if (!this.running) return;
     this.running = false;
+    this.engineers?.close();
     this.clearTimer(this.rigTimer);
     // Polling stops first, so no batch starts after the flush.
     this.abort.abort();
@@ -609,6 +631,8 @@ export class Hub {
   }
 
   isConnected(sessionId: string): boolean {
+    try { if (this.engineers?.provider() === "codex" && this.store.get(sessionId)) return true; }
+    catch { return true; } // The delivery path reports an invalid selection without sending to the wrong agent.
     return this.connOf(sessionId) !== undefined;
   }
 
@@ -782,14 +806,14 @@ export class Hub {
   // cannot take an answer any more: its polls end with a request to ask again, and what the hub kept of its
   // dialogs goes. Called after the window is no longer counted as the session's.
   private releaseSession(sid: string): void {
-    if (this.connOf(sid)) return;
+    if (this.isConnected(sid)) return;
     this.endPolls(sid, answers => askAgainReason("windowGone", answers), this.m().pollAskedAgain);
     this.forgetDialogs(sid);
   }
 
   // What the hub keeps of a session's dialogs lives while the session has a window or an open poll.
   private forgetDialogs(sid: string): void {
-    if (this.connOf(sid) || this.pollsOf(sid).length > 0) return;
+    if (this.isConnected(sid) || this.pollsOf(sid).length > 0) return;
     this.taken.delete(sid);
     this.anonymousAsk.delete(sid);
     this.warnedDialogs.delete(sid);
@@ -972,6 +996,10 @@ ${msg.text}`);
   // "typing…" in the topic of a busy window's session while the mode is on.
   private showTyping(ws: WS): void {
     const sid = ws.data.sessionId;
+    if (sid) this.showSessionTyping(sid);
+  }
+
+  private showSessionTyping(sid: string): void {
     const rec = sid ? this.store.get(sid) : undefined;
     const topicId = rec?.topicId;
     const api = this.opts.api;
@@ -1202,11 +1230,14 @@ ${msg.text}`);
       await api.removeKeyboard(groupId, press.messageId).catch(e => this.log.warn(`removing the buttons failed: ${e}`));
       return;
     }
-    const ws = this.connOf(p.sessionId);
-    const outcome = ws ? (behavior === "allow" ? this.m().permissionAllowed : this.m().permissionDenied) : this.m().permissionNotDelivered;
-    if (ws) {
+    const codex = this.codexApprovals.get(p.requestId);
+    const ws = codex ? undefined : this.connOf(p.sessionId);
+    const delivered = codex?.sessionId === p.sessionId || ws !== undefined;
+    const outcome = delivered ? (behavior === "allow" ? this.m().permissionAllowed : this.m().permissionDenied) : this.m().permissionNotDelivered;
+    if (delivered) {
       this.permissions.delete(m[1]);
-      this.send(ws, { type: "permissionReply", requestId: p.requestId, behavior });
+      if (codex) codex.answer(behavior);
+      else if (ws) this.send(ws, { type: "permissionReply", requestId: p.requestId, behavior });
       this.log.info(`permission ${p.requestId} of session ${p.sessionId}: ${behavior} by ${press.fromId}`);
     }
     await api.answerCallbackQuery(press.id, outcome).catch(e => this.log.warn(`answering a button press failed: ${e}`));
@@ -1329,6 +1360,7 @@ ${msg.text}`);
   // send it now; the question then queues behind it. Settles when the
   // window answers, or after catchUpMs: an older window never does.
   private catchUp(sessionId: string, key: string): Promise<void> {
+    if (this.engineers?.provider() === "codex") return Promise.resolve();
     const ws = this.connOf(sessionId);
     if (!ws) return Promise.resolve();
     return new Promise(resolve => {
@@ -1438,7 +1470,7 @@ ${msg.text}`);
     const parsed = parsePollPress(press.data);
     const known = parsed ? this.polls.get(parsed.key) : undefined;
     // Nobody is left to take the answer: the session's polls are refused with a request to ask again and the button is stale.
-    const closed = known && !this.connOf(known.sessionId);
+    const closed = known && !this.isConnected(known.sessionId);
     if (known && closed) this.endPolls(known.sessionId, answers => askAgainReason("windowGone", answers), this.m().pollAskedAgain);
     // Only the shown poll of a session takes presses; a waiting one has no message.
     const p = closed || !known?.started ? undefined : known;
@@ -1985,6 +2017,7 @@ ${msg.text}`);
           }
           online = wasOnline = true;
           this.botReady = true;
+          if (!failures) this.spawn(this.resumeCodexInbox(api));
           if (this.terminals) this.spawn(this.terminals.scan());
           this.rigLifecycle?.ready();
           failures = 0;
@@ -2091,6 +2124,18 @@ ${msg.text}`);
       this.log.info(`message ${m.message_id} replies to ${r.message_id}: ${quote}; fields ${Object.keys(m).join(", ")}`);
     }
     const hubCmd = m.text !== undefined ? hubCommandOf(m.text, this.botUsername) : undefined;
+    if (hubCmd && this.engineers?.provider() === "codex" && ["run", "stop", "compact", "mode", "cleanup", "info", "terminal"].includes(hubCmd.name)) {
+      try {
+        if (hubCmd.name === "stop") {
+          await this.engineers.interrupt(route.sessionId);
+          this.notice(route.sessionId, this.m().engineerInterrupted, "info");
+        } else if (hubCmd.name === "run") {
+          await this.engineers.prepare(route.sessionId);
+          this.notice(route.sessionId, this.m().engineerReady, "info");
+        } else this.notice(route.sessionId, this.m().engineerCodexCommand({ command: hubCmd.name }), "info");
+      } catch (error) { this.notice(route.sessionId, this.m().engineerFailure({ reason: error instanceof Error ? error.message : String(error) }), "warning"); }
+      return;
+    }
     if (hubCmd?.name === "terminal") {
       try {
         if (!this.terminals) throw new Error("Terminal relay is not installed");
@@ -2115,6 +2160,8 @@ ${msg.text}`);
     // Before the message is kept on disk: the next hub would otherwise get it from there and from Telegram.
     this.assertDeliveryOpen();
     this.terminalInbox?.add(route.sessionId, rest);
+    if (this.engineerSwitchDone) await this.engineerSwitchDone;
+    if (this.engineers?.provider() === "codex") return this.deliver(api, route.sessionId, rest);
     if (route.action === "inactive") {
       if (this.terminals && await this.terminals.running(route.sessionId)) {
         if (!this.hold(route.sessionId, { message: rest })) this.retainHeld(route.sessionId, [{ message: rest }]);
@@ -2258,6 +2305,11 @@ ${msg.text}`);
   // and starts its own.
   private async deliver(api: TelegramApi, sessionId: string, m: Message): Promise<void> {
     this.assertDeliveryOpen();
+    if (this.engineers?.provider() === "codex" || this.engineerSwitchDone) {
+      // The poll loop must keep accepting approvals and /stop while a model turn waits.
+      this.spawn(this.queueBatch(sessionId, api, [m]));
+      return;
+    }
     if (this.hold(sessionId, { message: m })) return;
     if (!this.connOf(sessionId)) return this.toInactive(api, sessionId, [m]);
     // Held messages are still being handed over: this one goes after the
@@ -2317,6 +2369,29 @@ ${msg.text}`);
   // as one notification, their texts after blank lines and their files named
   // in the text.
   private async sendBatch(api: TelegramApi, sessionId: string, messages: Message[], entry: QueuedBatch): Promise<void> {
+    if (this.engineerSwitchDone) await this.engineerSwitchDone;
+    try {
+      if (this.engineers?.provider() === "codex") {
+        this.codexRunning.add(sessionId);
+        this.showSessionTyping(sessionId);
+        try {
+          // Telegram message ids are stable across batching and restart. A batch key would change
+          // when only part of an acknowledged batch is restored and could execute an action twice.
+          for (const message of messages) {
+            const key = String(message.message_id);
+            const content = await this.itemContent(api, isInterrupt(message) ? withoutInterrupt(message) : message);
+            const answer = await this.engineers.run(sessionId, key, content);
+            this.enqueue(sessionId, `codex-${sessionId}-${key}`, answer, true, true);
+            this.terminalInbox?.seen([message.message_id]);
+            this.deliveredItems.add(message);
+          }
+        } finally { this.codexRunning.delete(sessionId); }
+        return;
+      }
+    } catch (error) {
+      this.notice(sessionId, this.m().engineerFailure({ reason: error instanceof Error ? error.message : String(error) }), "warning");
+      throw error;
+    }
     const remaining = messages.filter(message => !this.hold(sessionId, { message }));
     if (!remaining.length) return;
     messages = remaining;
@@ -2343,7 +2418,7 @@ ${msg.text}`);
       if (entry.captured) return;
       if (this.rerouteBatch(sessionId, ws, messages)) return;
       if (ws.data.reportsSeen) this.reactLater(first.message_id);
-      this.send(ws, { type: "inbound", content, meta, ...flag });
+      await this.sendEngineerInbound(ws, sessionId, { type: "inbound", content, meta, ...flag });
       if (!ws.data.reportsSeen) this.terminalInbox?.seen(messages.map(message => message.message_id));
       for (const message of messages) this.deliveredItems.add(message);
       this.log.info(`message ${first.message_id} in topic ${first.message_thread_id} → session ${sessionId}: ${shapeOf(first, content)}`);
@@ -2361,10 +2436,30 @@ ${msg.text}`);
       const oldest = this.batchIds.keys().next();
       if (this.batchIds.size > MAX_BATCH_IDS && !oldest.done) this.batchIds.delete(oldest.value);
     }
-    this.send(ws, { type: "inbound", content, meta: { ...baseMeta(first), message_ids: ids.join(",") }, ...flag });
+    await this.sendEngineerInbound(ws, sessionId, { type: "inbound", content, meta: { ...baseMeta(first), message_ids: ids.join(",") }, ...flag });
     if (!ws.data.reportsSeen) this.terminalInbox?.seen(messages.map(message => message.message_id));
     for (const message of messages) this.deliveredItems.add(message);
     this.log.info(`messages ${ids.join(", ")} in topic ${first.message_thread_id} → session ${sessionId}: ${messages.map(kindOfMessage).join(", ")}, ${content.length} chars`);
+  }
+
+  private async resumeCodexInbox(api: TelegramApi): Promise<void> {
+    if (this.engineers?.provider() !== "codex") return;
+    for (const [sessionId, held] of this.retained) {
+      const messages = held.flatMap(item => "message" in item ? [item.message] : []);
+      if (!messages.length) continue;
+      this.retained.delete(sessionId);
+      this.spawn(this.queueBatch(sessionId, api, messages));
+    }
+  }
+
+  private async sendEngineerInbound(ws: WS, sessionId: string, message: Extract<HubToPlugin, { type: "inbound" }>): Promise<void> {
+    const pending = this.store.get(sessionId)?.claudeHandoffPending;
+    const history = pending && this.engineers ? await this.engineers.handoff(sessionId) : "";
+    if (this.connOf(sessionId) !== ws) throw new Error("Claude disconnected before the handoff was delivered");
+    const before = this.messagesTo.get(ws) ?? 0;
+    this.send(ws, history ? { ...message, content: `${this.m().engineerHistory}\n\n${history}\n\n${this.m().engineerCurrentMessage}\n${message.content}` } : message);
+    if ((this.messagesTo.get(ws) ?? 0) === before) throw new Error("Claude did not accept the incoming message");
+    if (pending) this.store.patch(sessionId, { claudeHandoffPending: false });
   }
 
   // A message of a batch: its own text first, then its files named.
@@ -2921,6 +3016,15 @@ ${msg.text}`);
   // What a start or mode change gave up on is handled as a new topic message would be at this
   // moment: into the open window, else into a start under way, else it starts the session.
   private releaseHeld(sessionId: string, held: Held[]): void {
+    if (this.engineers?.provider() === "codex" && this.opts.api) {
+      const messages = held.flatMap(item => "message" in item ? [item.message] : []);
+      if (messages.length) {
+        const api = this.opts.api;
+        this.whenReady(() => this.queueBatch(sessionId, api, messages));
+        // Reports from work started by Claude keep their original recipient; owner messages do not.
+        held = held.filter(item => !("message" in item));
+      }
+    }
     if (!held.length) {
       if (this.connOf(sessionId) && this.execs) this.whenReady(() => this.execs?.connected(sessionId));
       return;
@@ -3009,6 +3113,7 @@ ${msg.text}`);
   busy(): string[] {
     const parts: [string, boolean][] = [
       ["spawned work", this.spawned.size > 0],
+      ["chief engineer", this.engineers?.busy() === true],
       ["updates in flight", this.updatesInFlight > 0],
       ["machine commands", this.machineTasks.size > 0 || this.machineQueries > 0],
       ["catch-ups", this.catchUps.size > 0],
@@ -3027,8 +3132,9 @@ ${msg.text}`);
   // A question or permission request counts only while its window is open: after it closes nobody can answer.
   private rigIdle(): boolean {
     return ![...this.conns].some(ws => ws.data.busy)
-      && ![...this.permissions.values()].some(permission => !permission.settled && this.connOf(permission.sessionId))
-      && ![...this.polls.values()].some(poll => this.connOf(poll.sessionId))
+      && !this.engineers?.busy()
+      && ![...this.permissions.values()].some(permission => !permission.settled && this.isConnected(permission.sessionId))
+      && ![...this.polls.values()].some(poll => !poll.done && this.isConnected(poll.sessionId))
       && !this.catchUps.size && !this.questionSends.size
       && !(this.execs?.running() ?? 0) && !this.machineQueries && !this.machineTasks.size && !this.updatesInFlight
       && !this.launches.size && !this.readyTimers.size
@@ -3074,12 +3180,74 @@ ${msg.text}`);
     }
   }
 
+  private codexApproval(sessionId: string, request: CodexOwnerRequest): Promise<"allow" | "deny"> {
+    const requestId = `codex-${randomUUID()}`;
+    return new Promise(resolve => {
+      const finish = (decision: "allow" | "deny") => {
+        request.signal.removeEventListener("abort", aborted);
+        this.codexApprovals.delete(requestId);
+        for (const [key, permission] of this.permissions) if (permission.requestId === requestId) this.permissions.delete(key);
+        resolve(request.signal.aborted ? "deny" : decision);
+      };
+      const aborted = () => finish("deny");
+      if (request.signal.aborted) return resolve("deny");
+      this.codexApprovals.set(requestId, { sessionId, answer: finish });
+      request.signal.addEventListener("abort", aborted, { once: true });
+      this.askPermission(sessionId, { type: "permission", requestId, toolName: request.method, description: String(request.params.reason ?? request.method), inputPreview: JSON.stringify(request.params) });
+    });
+  }
+
+  private async onEngineerCommand(provider: "claude" | "codex" | undefined, message: Message, destination: MachineDestination): Promise<void> {
+    const id = `machine-${destination.chatId}-${message.message_id}`;
+    if (provider && this.machineOutbox.handled(id)) return;
+    const answer = (text: string, error = false) => this.machineOutbox.post(id, destination, text, !error);
+    if (!provider) {
+      const current = await this.rig.engineer();
+      answer(current.ok ? this.m().engineerStatus({ provider: current.value.provider }) : literal(rigErrorText(current.error, this.m())), !current.ok);
+      return;
+    }
+    const sessionId = destination.topicId === undefined ? undefined : this.store.findByTopic(destination.topicId);
+    if (!sessionId) { answer(this.m().engineerUseTopic, true); return; }
+    if (!this.engineers) { answer(this.m().engineerUnavailable, true); return; }
+    if (this.engineerSwitch || this.codexRunning.size || this.batches.size || this.batchSends.size || this.launches.size
+      || this.engineers.busy() || [...this.conns].some(ws => ws.data.busy)
+      || [...this.polls.values()].some(poll => !poll.done)
+      || [...this.permissions.values()].some(permission => !permission.settled)) {
+      answer(this.m().engineerBusy, true); return;
+    }
+    this.engineerSwitch = true;
+    let release!: () => void;
+    this.engineerSwitchDone = new Promise<void>(resolve => { release = resolve; });
+    try {
+      const previous = this.engineers.provider();
+      if (previous !== provider) {
+        if (provider === "codex") await this.engineers.prepare(sessionId);
+        else if (!this.connOf(sessionId)) { answer(this.m().engineerClaudeUnavailable, true); return; }
+        const selected = await this.rig.engineer(provider);
+        if (!selected.ok) {
+          if (provider === "codex") this.engineers.disconnect();
+          answer(literal(rigErrorText(selected.error, this.m())), true); return;
+        }
+        if (provider === "claude") {
+          // Each topic imports its own Codex history lazily on the next owner message.
+          this.engineers.disconnect();
+        }
+      }
+      this.machineOutbox.markHandled(id);
+      answer(this.m().engineerSelected({ provider }));
+    } catch (error) {
+      answer(this.m().engineerFailure({ reason: error instanceof Error ? error.message : String(error) }), true);
+    } finally { this.engineerSwitch = false; this.engineerSwitchDone = undefined; release(); }
+  }
+
   private async onMachineCommand(command: MachineCommand, message: Message, destination: MachineDestination): Promise<void> {
     const id = `machine-${destination.chatId}-${message.message_id}`;
     const answer = (text: string, error = false) => this.machineOutbox.post(id, destination, text, !error);
     const action = rigAction(command, this.m());
     if (!action.ok) answer(action.error, true);
-    else if (action.value.kind === "features" || action.value.kind === "status") {
+    else if (action.value.kind === "engineer") {
+      await this.onEngineerCommand(action.value.provider, message, destination);
+    } else if (action.value.kind === "features" || action.value.kind === "status") {
       this.machineQueries++;
       try {
         if (action.value.kind === "features") {
