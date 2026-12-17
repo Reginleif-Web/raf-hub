@@ -88,6 +88,22 @@ test('an owed Codex report survives failed delivery and can be acknowledged afte
   expect(loadRuns(f.file)[0]?.reported).toBe(true);
 });
 
+test('a Codex report stays owed while Claude is selected and is delivered to Codex after switching back', async () => {
+  const f = fixture([owedReport({ originProvider: 'codex' })]);
+  f.provider('claude');
+  f.delivery(async () => undefined);
+  f.execs.retryCodexReports();
+  await f.settle();
+  expect(f.claude).toEqual([]);
+  expect(loadRuns(f.file)[0]).toMatchObject({ reported: false, reportTail: 'diagnostic result' });
+  f.provider('codex');
+  f.delivery(async () => '');
+  f.execs.retryCodexReports();
+  await f.settle();
+  expect(f.claude).toEqual([]);
+  expect(loadRuns(f.file)[0]?.reported).toBe(true);
+});
+
 test('legacy reports without a provider still go to the Claude connection', async () => {
   const f = fixture([owedReport()]);
   f.execs.connected(SESSION);
