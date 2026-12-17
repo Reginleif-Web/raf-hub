@@ -290,13 +290,46 @@ test('a crash after the paid check started and before its verdict was written ne
   // The retry names the same turn, so the hook finds its claim and answers "outcome unknown" (exit 3) instead of charging.
   expect(judge.calls.map(call => call.turn_id)).toEqual(['turn-1', 'turn-1']);
   expect(f.host.turns).toBe(1);
-  expect(f.texts()).toEqual(['All green']);
+  // The review ends without a verdict and never will have one: the owner is told once.
+  expect(f.texts()).toEqual(['All green', en.reflectionNoVerdict]);
   expect(restarted['store'].get(SESSION)?.codexReview).toBeUndefined();
-  // The uncertain turn is never offered to the judge again, however often the hub restarts.
+  // The uncertain turn is never offered to the judge again, however often the hub restarts, and is not announced again.
   const again = f.startHub();
   await again['resumeCodexReviews']();
   await f.settle();
   expect(judge.calls).toHaveLength(2);
+  expect(f.texts()).toEqual(['All green', en.reflectionNoVerdict]);
+});
+
+test('a review whose judge died with no verdict tells the owner once, however the judge died', async () => {
+  for (const dead of [{ code: 3, stdout: '', stderr: 'judge interrupted; outcome unknown' }, { code: 1, stdout: '', stderr: 'judge crashed' }]) {
+    const f = fixture();
+    const judge = judgeOf(f, async () => dead);
+    f.script(async () => 'All green');
+    await f.say('Fix the build');
+    expect(judge.calls).toHaveLength(1);
+    expect(f.texts()).toEqual(['All green', en.reflectionNoVerdict]);
+    expect(f.store().get(SESSION)?.codexReview).toBeUndefined();
+    expect(f.host.turns).toBe(1);
+  }
+});
+
+test('a review the owner stopped, or that a newer request made stale, gives no no-verdict notice', async () => {
+  const stopped = fixture();
+  judgeOf(stopped, async (_input, signal) => hanging(signal));
+  stopped.script(async () => 'All green');
+  await stopped.say('Fix the build');
+  await stopped.say('/stop');
+  expect(stopped.texts().filter(text => text === en.reflectionNoVerdict)).toEqual([]);
+  const stale = fixture();
+  stale.script(async c => `Answer to ${c.text}`);
+  let finish!: (value: { code: number; stdout: string; stderr: string }) => void;
+  judgeOf(stale, input => input.owner_text === 'First request' ? new Promise(resolve => { finish = resolve; }) : Promise.resolve({ code: 0, stdout: '', stderr: '' }));
+  await stale.say('First request');
+  await stale.say('Second request');
+  finish({ code: 3, stdout: '', stderr: 'judge interrupted; outcome unknown' });
+  await stale.settle();
+  expect(stale.texts().filter(text => text === en.reflectionNoVerdict)).toEqual([]);
 });
 
 // --- a stale reflection is cancelled and never comes back ---------------------------------------------------

@@ -67,7 +67,8 @@ import { RigEvents, RIG_POLL_MS } from "./rig-events.ts";
 import { hubCommit, RigLifecycle, startedCommit } from "./rig-lifecycle.ts";
 import { TerminalRelay } from "./terminal-relay.ts";
 import { CODEX_TERMINAL_HINT, CODEX_TERMINAL_TITLE, CodexTerminalSurface, type CodexTerminalState } from "./codex-terminal.ts";
-import { TerminalInbox, transcriptMessageIds } from "./terminal-inbox.ts";
+import { TerminalInbox, transcriptMessageIds, type Engineer } from "./terminal-inbox.ts";
+import { checkpointKeys, keyMessageIds, mayHaveBeenRead, startedMessageIds, turnKey } from "./redelivery.ts";
 import { CodexCleanupFailed, CodexCleanupRefused, CodexReflectionInterrupted, CodexSessionStopped, EngineerRouter, type EngineerConversation } from "./engineer-router.ts";
 import { runCodexReflection } from "./codex-reflection.ts";
 import type { CodexPendingReview } from "./sessions.ts";
@@ -134,6 +135,10 @@ const REACTION_DELAY_MS = 3000;
 // window, or this long after its first message at the latest.
 const BATCH_QUIET_MS = 1000;
 const BATCH_MAX_MS = 10_000;
+// A Codex message whose turn never started (its connection failed first) is given again once the connection is back.
+// Codex has no connection of its own to watch: the hub opens one after these pauses until it succeeds, silently (the
+// owner was told of the failure) and without a model call.
+const CODEX_RETRY_MS = [5_000, 30_000, 120_000, 600_000];
 // How long a question waits for its window to relay the text written
 // before the call; a window too old to answer costs this much.
 const CATCH_UP_MS = 1000;
@@ -187,7 +192,7 @@ type Inbound = { content: string; meta: ChannelMeta; onSent(): void };
 // What a starting session gets once it connects: topic messages and the
 // results of topic commands.
 type Held = { message: Message } | { inbound: Inbound };
-type QueuedBatch = { messages: Message[]; captured: boolean };
+type QueuedBatch = { messages: Message[]; captured: boolean; /** No messages of its own: it hands the unread ones to Codex when its turn in the queue comes. */ retry?: true };
 type Replay = { held: Held[]; inFlight: Held[]; after: (() => void)[] };
 // A rig action that ends the session's window is running (a stop or a cleanup): `actions` of them are in
 // flight; `stopped` is set once one ended the process, `failed` once one failed, `closing` once all are done
@@ -438,6 +443,14 @@ export class Hub {
   private codexImages = new Map<string, ReadonlySet<string>>();
   private codexQuestionTurns = new Map<string, { key: string; cancellation: AbortController }>();
   private codexReviews = new Map<string, AbortController>();
+  // The window each message was handed to by this hub, until the agent reports it has it.
+  private handedWindows = new Map<number, WS>();
+  // The messages of the Codex turns that run now: handed, not read yet, and not to be handed again meanwhile.
+  private codexInFlight = new Set<number>();
+  // The retry of a Codex connection that failed before a turn started: which attempt, and its timer.
+  private codexRetries = new Map<string, { attempt: number; timer?: ReturnType<typeof setTimeout> }>();
+  // Held messages the hub gives back (older than anything held) get orders below zero, oldest lowest.
+  private earliestOrder = 0;
 
 
   constructor(private opts: HubOptions) {
@@ -504,9 +517,7 @@ export class Hub {
       const cfg = opts.config();
       for (const [sid, messages] of this.terminalInbox.entries()) {
         if (!this.store.get(sid)) continue;
-        let seen: number[] = [];
-        const transcript = this.transcriptOf(sid);
-        if (transcript && cfg.groupId) try { seen = transcriptMessageIds(readFileSync(transcript, "utf8"), cfg.groupId); } catch {}
+        const seen = this.transcriptSeen(sid);
         this.terminalInbox.seen(seen);
         const acknowledged = new Set(seen);
         const allowed = messages.filter(message => !acknowledged.has(message.message_id) && String(message.chat.id) === cfg.groupId && cfg.allowFrom.includes(String(message.from?.id)));
@@ -650,6 +661,7 @@ export class Hub {
     if (!this.running) return;
     this.running = false;
     for (const review of this.codexReviews.values()) review.abort();
+    for (const sessionId of [...this.codexRetries.keys()]) this.clearCodexRetry(sessionId);
     this.engineers?.close();
     this.clearTimer(this.rigTimer);
     // Polling stops first, so no batch starts after the flush.
@@ -668,6 +680,7 @@ export class Hub {
     // Waiting batches go at once, while the windows are still connected; an
     // update handled meanwhile may start one more.
     while (this.batches.size || this.batchSends.size) {
+      this.dropWaitingCodexBatches();
       await Promise.all([...this.batches.keys(), ...this.batchSends.keys()].map(sid => this.flushBatch(sid)));
     }
     // Nothing is awaited between the last check above and this line: a message that comes later is not handled.
@@ -687,6 +700,17 @@ export class Hub {
     this.execs?.stop();
     this.server?.stop(true);
     this.log.info("hub stopped");
+  }
+
+  // Codex batches still in their quiet window are not started with the engineer already closed: their messages are in
+  // the inbox, and the next hub gives them to Codex (a failed turn here would only tell the owner of a restart).
+  private dropWaitingCodexBatches(): void {
+    if (this.currentEngineer() !== "codex") return;
+    for (const [sessionId, batch] of this.batches) {
+      this.clearTimer(batch.quietTimer);
+      this.clearTimer(batch.maxTimer);
+      this.batches.delete(sessionId);
+    }
   }
 
   isConnected(sessionId: string): boolean {
@@ -891,11 +915,22 @@ export class Hub {
     const sid = ws.data.sessionId;
     if (!this.running) return;
     if (sid) this.log.info(`window for session ${sid} disconnected`);
+    if (sid) this.lostTurn(ws, sid);
     if (sid) this.releaseSession(sid);
     // The window a stop or a cleanup ended is gone: what was held meanwhile goes the way a new topic message would.
     const closing = [...this.launches].filter(([launchSid, l]) => l.ending?.closing && this.endingSettled(launchSid, l.old));
     for (const [launchSid, l] of closing) this.finishEnding(launchSid, l);
     this.armIdle();
+  }
+
+  // A window that closes in the middle of a turn took its turn with it: whatever it did is unknown, so the turn is
+  // never run again and the owner is told, the way a failed Codex turn tells them. A window the hub itself ends
+  // (a stop, a cleanup, a mode change) says nothing.
+  private lostTurn(ws: WS, sessionId: string): void {
+    if (!ws.data.busy) return;
+    try { if (this.engineers?.provider() === "codex") return; } catch { /* an unreadable selection is not Codex */ }
+    if ([...this.launches.values()].some(launch => launch.ending || launch.old.has(ws))) return;
+    this.notice(sessionId, this.m().engineerFailure({ reason: this.m().engineerWindowLost }), "warning");
   }
 
   // With idleMs 0 (the service's --always-on) the hub stays up with no window
@@ -2431,17 +2466,22 @@ ${msg.text}`);
   // and starts its own.
   private async deliver(api: TelegramApi, sessionId: string, m: Message): Promise<void> {
     this.assertDeliveryOpen();
-    if (this.engineers?.provider() === "codex" || this.engineerSwitchDone) {
+    if (this.engineerSwitchDone) {
       // The poll loop must keep accepting approvals and /stop while a model turn waits.
       this.spawn(this.queueBatch(sessionId, api, [m]));
       return;
     }
-    if (this.hold(sessionId, { message: m })) return;
-    if (!this.connOf(sessionId)) return this.toInactive(api, sessionId, [m]);
-    // Held messages are still being handed over: this one goes after the
-    // older ones.
-    const open = this.replays.get(sessionId);
-    if (open) return void this.keepInOrder(open.held, { message: m });
+    // Codex has no window to wait for: its messages gather in the same quiet window as Claude's and go as one turn.
+    if (this.engineers?.provider() === "codex") {
+      if (this.codexRetries.get(sessionId)?.timer === undefined) this.codexRetries.delete(sessionId);
+    } else {
+      if (this.hold(sessionId, { message: m })) return;
+      if (!this.connOf(sessionId)) return this.toInactive(api, sessionId, [m]);
+      // Held messages are still being handed over: this one goes after the
+      // older ones.
+      const open = this.replays.get(sessionId);
+      if (open) return void this.keepInOrder(open.held, { message: m });
+    }
     if (isInterrupt(m)) this.spawn(this.flushBatch(sessionId));
     const quietMs = this.opts.batchQuietMs ?? BATCH_QUIET_MS;
     const b = this.batches.get(sessionId);
@@ -2472,9 +2512,9 @@ ${msg.text}`);
     return this.batchSends.get(sessionId) ?? Promise.resolve();
   }
 
-  private queueBatch(sessionId: string, api: TelegramApi, messages: Message[]): Promise<void> {
+  private queueBatch(sessionId: string, api: TelegramApi, messages: Message[], retry = false): Promise<void> {
     for (const message of messages) this.deliveryOrder(message);
-    const entry = { messages, captured: false };
+    const entry: QueuedBatch = { messages, captured: false, ...(retry ? { retry: true as const } : {}) };
     const items = this.batchItems.get(sessionId) ?? new Set<QueuedBatch>();
     items.add(entry);
     this.batchItems.set(sessionId, items);
@@ -2497,52 +2537,17 @@ ${msg.text}`);
   private async sendBatch(api: TelegramApi, sessionId: string, messages: Message[], entry: QueuedBatch): Promise<void> {
     if (this.engineerSwitchDone) await this.engineerSwitchDone;
     messages = this.withoutHandedOver(sessionId, messages);
-    if (!messages.length) return;
+    if (!messages.length && !entry.retry) return;
     try {
       if (this.engineers?.provider() === "codex") {
-        this.codexRunning.add(sessionId);
-        this.showSessionTyping(sessionId);
-        try {
-          // Telegram message ids are stable across batching and restart. A batch key would change
-          // when only part of an acknowledged batch is restored and could execute an action twice.
-          for (const message of messages) {
-            this.cancelCodexReview(sessionId);
-            const key = String(message.message_id);
-            // From here the message is Codex's, however the turn ends: a failed turn keeps its checkpoint, and Claude
-            // never gets the message as a command (see withoutHandedOver).
-            this.terminalInbox?.hand([message.message_id], "codex");
-            const images: string[] = [];
-            const content = await this.itemContent(api, isInterrupt(message) ? withoutInterrupt(message) : message, images);
-            this.codexImages.set(sessionId, new Set(images));
-            const questions = new AbortController();
-            this.codexQuestionTurns.set(sessionId, { key, cancellation: questions });
-            let answer: string | undefined;
-            let completedTurn = false;
-            try {
-              answer = await this.engineers.run(sessionId, key, content, images,
-                this.opts.rigDir ? () => { completedTurn = true; } : undefined,
-                (itemId, text) => this.enqueue(sessionId, `codex-progress-${sessionId}-${key}-${itemId}`, text, false, true));
-            } catch (error) {
-              if (!(error instanceof CodexSessionStopped)) throw error;
-              // The owner cancelled this turn. Later messages in the same batch still need delivery.
-            } finally {
-              questions.abort();
-              this.codexQuestionTurns.delete(sessionId);
-            }
-            if (answer !== undefined) this.enqueue(sessionId, `codex-${sessionId}-${key}`, answer, true, true);
-            this.terminalInbox?.seen([message.message_id]);
-            this.deliveredItems.add(message);
-            const review = completedTurn ? this.store.get(sessionId)?.codexReview : undefined;
-            if (review?.ownerKey === key) this.spawn(this.reflectCodex(sessionId, review));
-          }
-        } finally {
-          this.codexImages.delete(sessionId);
-          this.codexRunning.delete(sessionId);
-        }
+        await this.runCodexBatch(api, sessionId, messages);
         return;
       }
+      if (!messages.length) return;
     } catch (error) {
       this.notice(sessionId, this.m().engineerFailure({ reason: error instanceof Error ? error.message : String(error) }), "warning");
+      // A turn that never started can be given again once the connection is back (see redelivery.ts).
+      this.scheduleCodexRetry(sessionId);
       throw error;
     }
     const remaining = messages.filter(message => !this.hold(sessionId, { message }));
@@ -2572,8 +2577,7 @@ ${msg.text}`);
       if (this.rerouteBatch(sessionId, ws, messages)) return;
       if (ws.data.reportsSeen) this.reactLater(first.message_id);
       await this.sendEngineerInbound(ws, sessionId, { type: "inbound", content, meta, ...flag });
-      this.terminalInbox?.hand(ids, "claude");
-      if (!ws.data.reportsSeen) this.terminalInbox?.seen(messages.map(message => message.message_id));
+      this.handToWindow(ids, ws);
       for (const message of messages) this.deliveredItems.add(message);
       this.log.info(`message ${first.message_id} in topic ${first.message_thread_id} → session ${sessionId}: ${shapeOf(first, content)}`);
       return;
@@ -2591,10 +2595,128 @@ ${msg.text}`);
       if (this.batchIds.size > MAX_BATCH_IDS && !oldest.done) this.batchIds.delete(oldest.value);
     }
     await this.sendEngineerInbound(ws, sessionId, { type: "inbound", content, meta: { ...baseMeta(first), message_ids: ids.join(",") }, ...flag });
-    this.terminalInbox?.hand(ids, "claude");
-    if (!ws.data.reportsSeen) this.terminalInbox?.seen(messages.map(message => message.message_id));
+    this.handToWindow(ids, ws);
     for (const message of messages) this.deliveredItems.add(message);
     this.log.info(`messages ${ids.join(", ")} in topic ${first.message_thread_id} → session ${sessionId}: ${messages.map(kindOfMessage).join(", ")}, ${content.length} chars`);
+  }
+
+  // The messages of one quiet window are one turn of the Codex engineer, as they are one request to Claude, their texts
+  // after blank lines in the order they were sent. A message a turn was already started for (before a restart) keeps
+  // that turn: it is never run again. What an earlier failed connection left unread goes first.
+  private async runCodexBatch(api: TelegramApi, sessionId: string, batch: Message[]): Promise<void> {
+    const engineers = this.engineers!;
+    const inbox = this.terminalInbox;
+    const asked = new Set(batch.map(message => message.message_id));
+    const messages = [...this.unread(sessionId, "codex").filter(message => !asked.has(message.message_id)), ...batch]
+      .sort((a, b) => a.message_id - b.message_id);
+    if (!messages.length) return;
+    this.codexRunning.add(sessionId);
+    this.showSessionTyping(sessionId);
+    // From here the messages are Codex's, however the turns end: a failed turn keeps its checkpoint, and Claude never
+    // gets them as a command (see withoutHandedOver). A turn that never started leaves them to be given again.
+    const ids = messages.map(message => message.message_id);
+    inbox?.hand(ids, "codex");
+    for (const id of ids) this.codexInFlight.add(id);
+    try {
+      for (const { messages: group, key, text } of this.codexGroups(sessionId, messages)) {
+        this.cancelCodexReview(sessionId);
+        const groupIds = group.map(message => message.message_id);
+        const images: string[] = [];
+        // Only the first message of a batch can interrupt: a "!" message starts its own batch.
+        const parts: string[] = [];
+        if (text === undefined) for (const [index, message] of group.entries()) parts.push(await this.itemContent(api, index === 0 && isInterrupt(message) ? withoutInterrupt(message) : message, images));
+        // A turn that was started before is asked again with its own words: the router answers from its checkpoint.
+        const content = text ?? parts.filter(part => part !== "").join("\n\n");
+        this.codexImages.set(sessionId, new Set(images));
+        const questions = new AbortController();
+        this.codexQuestionTurns.set(sessionId, { key, cancellation: questions });
+        let answer: string | undefined;
+        let completedTurn = false;
+        try {
+          answer = await engineers.run(sessionId, key, content, images,
+            this.opts.rigDir ? () => { completedTurn = true; } : undefined,
+            (itemId, text) => this.enqueue(sessionId, `codex-progress-${sessionId}-${key}-${itemId}`, text, false, true));
+        } catch (error) {
+          if (!(error instanceof CodexSessionStopped)) throw error;
+          // The owner cancelled this turn. Later messages in the same batch still need delivery.
+        } finally {
+          questions.abort();
+          this.codexQuestionTurns.delete(sessionId);
+        }
+        if (answer !== undefined) this.enqueue(sessionId, `codex-${sessionId}-${key}`, answer, true, true);
+        inbox?.seen(groupIds);
+        for (const id of groupIds) this.codexInFlight.delete(id);
+        for (const message of group) this.deliveredItems.add(message);
+        const review = completedTurn ? this.store.get(sessionId)?.codexReview : undefined;
+        if (review?.ownerKey === key) this.spawn(this.reflectCodex(sessionId, review));
+      }
+      this.clearCodexRetry(sessionId);
+    } finally {
+      for (const id of ids) this.codexInFlight.delete(id);
+      this.codexImages.delete(sessionId);
+      this.codexRunning.delete(sessionId);
+    }
+  }
+
+  // The turns of a batch: messages a turn was started for before stay in that turn, under its key and with its words,
+  // whatever its state (the router answers from its checkpoint and never runs it again, however the messages are
+  // regrouped); the others are one new turn, in order.
+  private codexGroups(sessionId: string, messages: Message[]): { messages: Message[]; key: string; text?: string }[] {
+    const record = this.store.get(sessionId);
+    const checkpoints = [...Object.values(record?.codexCheckpoints ?? {}), ...(record?.codexCheckpoint ? [record.codexCheckpoint] : [])]
+      .map(checkpoint => ({ checkpoint, ids: keyMessageIds(checkpoint.key) })).filter(({ ids }) => ids.length > 0);
+    const turns: { messages: Message[]; key: string; text?: string }[] = [];
+    let fresh: Message[] = [];
+    const flush = () => { if (fresh.length) turns.push({ messages: fresh, key: turnKey(fresh.map(message => message.message_id)) }); fresh = []; };
+    const placed = new Set<number>();
+    for (const message of messages) {
+      if (placed.has(message.message_id)) continue;
+      const started = checkpoints.find(({ ids }) => ids.includes(message.message_id));
+      if (!started) { fresh.push(message); continue; }
+      flush();
+      const group = messages.filter(other => started.ids.includes(other.message_id));
+      for (const other of group) placed.add(other.message_id);
+      turns.push({ messages: group, key: started.checkpoint.key, text: started.checkpoint.text });
+    }
+    flush();
+    return turns;
+  }
+
+  // Codex opens its connection with a turn, so a connection that failed before the turn started has nothing that
+  // comes back by itself: the hub opens one after growing pauses, silently (the owner was told of the failure), and
+  // gives the unread messages again once it is open.
+  private scheduleCodexRetry(sessionId: string): void {
+    const known = this.codexRetries.get(sessionId);
+    if (!this.running || known?.timer !== undefined) return;
+    const pause = CODEX_RETRY_MS[known?.attempt ?? 0];
+    if (pause === undefined || !this.unread(sessionId, "codex").length) return;
+    const retry: { attempt: number; timer?: ReturnType<typeof setTimeout> } = { attempt: (known?.attempt ?? 0) + 1 };
+    retry.timer = this.setTimer(() => { retry.timer = undefined; this.spawn(this.retryCodex(sessionId)); }, pause);
+    this.codexRetries.set(sessionId, retry);
+  }
+
+  private async retryCodex(sessionId: string): Promise<void> {
+    const engineers = this.engineers;
+    const api = this.opts.api;
+    if (!this.running || !engineers || !api || !this.unread(sessionId, "codex").length) return;
+    try { await engineers.prepare(sessionId); }
+    catch { return this.scheduleCodexRetry(sessionId); }
+    // Queued behind whatever runs now; the unread messages are taken when its turn comes, none twice.
+    await this.queueBatch(sessionId, api, [], true);
+  }
+
+  private clearCodexRetry(sessionId: string): void {
+    const retry = this.codexRetries.get(sessionId);
+    if (retry?.timer !== undefined) this.clearTimer(retry.timer);
+    this.codexRetries.delete(sessionId);
+  }
+
+  // The messages are with the window. A plugin that reports what the agent has takes them off the inbox with that
+  // report; one that does not has them as soon as they are sent.
+  private handToWindow(ids: number[], ws: WS): void {
+    this.terminalInbox?.hand(ids, "claude");
+    if (!ws.data.reportsSeen) return this.terminalInbox?.seen(ids);
+    for (const id of ids) this.handedWindows.set(id, ws);
   }
 
   private async resumeCodexInbox(api: TelegramApi): Promise<void> {
@@ -2658,6 +2780,7 @@ ${msg.text}`);
   // seen by its first message, so its other messages are cleared with it.
   private seen(messageId: number): void {
     const others = this.batchIds.get(messageId);
+    for (const id of [messageId, ...(others ?? [])]) this.handedWindows.delete(id);
     this.terminalInbox?.seen([messageId, ...(others ?? [])]);
     this.batchIds.delete(messageId);
     for (const id of others ?? []) this.clearTaken(id);
@@ -2725,6 +2848,8 @@ ${msg.text}`);
     switch (cmd.name) {
       case "stop": {
         this.codexReviews.get(sessionId)?.abort();
+        // A stopped session is not opened again behind the owner's back.
+        this.clearCodexRetry(sessionId);
         try {
           const stopped = engineer.stop(sessionId);
           if (this.store.get(sessionId)?.codexReview) this.store.patch(sessionId, { codexReview: undefined });
@@ -3104,6 +3229,50 @@ ${msg.text}`);
     }, CONNECT_WAIT_MS);
   }
 
+  // The topic messages the Claude transcript of the session names: what the agent has read, as the plugin's `seen`
+  // reports it from the same record.
+  private transcriptSeen(sessionId: string): number[] {
+    const groupId = this.opts.config().groupId;
+    const transcript = this.transcriptOf(sessionId);
+    if (!transcript || !groupId) return [];
+    try { return transcriptMessageIds(readFileSync(transcript, "utf8"), groupId); } catch { return []; }
+  }
+
+  private currentEngineer(): Engineer | undefined {
+    try { return this.engineers?.provider(); } catch { return undefined; }
+  }
+
+  // The messages of the session that were handed to the chief engineer, are not known to have been read, and are not
+  // on their way now: what may be handed to it again once its connection is back (the rule is in redelivery.ts).
+  private unread(sessionId: string, engineer: Engineer): Message[] {
+    const inbox = this.terminalInbox;
+    if (!inbox || this.currentEngineer() !== engineer) return [];
+    const handed = inbox.handed(sessionId, engineer);
+    if (!handed.length) return [];
+    const transcript = new Set(engineer === "claude" ? this.transcriptSeen(sessionId) : []);
+    const evidence = { transcript, started: startedMessageIds(this.store.get(sessionId)) };
+    const cfg = this.opts.config();
+    const onItsWay = (id: number): boolean => {
+      // A message of an open window, or of a turn that runs now, is that engineer's business.
+      if (engineer === "codex") return this.codexInFlight.has(id);
+      const window = this.handedWindows.get(id);
+      return window === undefined || this.conns.has(window);
+    };
+    const owed = handed.filter(message => !mayHaveBeenRead(engineer, message.message_id, evidence) && !onItsWay(message.message_id)
+      && String(message.chat.id) === cfg.groupId && cfg.allowFrom.includes(String(message.from?.id)));
+    // What the transcript names is read: the inbox lets it go for good.
+    inbox.seen([...transcript]);
+    for (const id of transcript) this.handedWindows.delete(id);
+    return owed;
+  }
+
+  // Messages the hub gives back go first among the held ones, in their own order, none twice.
+  private giveBack(held: Held[], messages: Message[]): void {
+    const fresh = messages.filter(message => !held.some(item => "message" in item && item.message.message_id === message.message_id));
+    for (const message of [...fresh].sort((a, b) => b.message_id - a.message_id)) this.deliveryOrders.set(message, --this.earliestOrder);
+    for (const message of fresh) this.keepInOrder(held, { message });
+  }
+
   // The transcript the hook named, else the one found by the session id.
   private transcriptOf(sessionId: string): string | undefined {
     const known = this.store.get(sessionId)?.transcript;
@@ -3170,10 +3339,13 @@ ${msg.text}`);
   // Command results the agent has not got go after the held messages, so one
   // held for this start is not sent twice.
   private launched(ws: WS, sessionId: string): void {
+    // What an earlier window of the session took and never read comes back with this one, before everything held.
+    const owed = this.unread(sessionId, "claude");
     const l = this.launches.get(sessionId);
     if (!l) {
-      const saved = this.retained.get(sessionId);
-      if (saved) {
+      const saved = [...(this.retained.get(sessionId) ?? [])];
+      this.giveBack(saved, owed);
+      if (saved.length) {
         this.retained.delete(sessionId);
         this.replay(sessionId, saved, () => this.execs?.connected(sessionId));
         return;
@@ -3200,6 +3372,7 @@ ${msg.text}`);
       ws.data.account = l.account;
       this.store.setWhere(sessionId, undefined, l.account);
     }
+    this.giveBack(l.held, owed);
     this.log.info(`session ${sessionId} started, ${l.held.length} held message(s) to deliver`);
     this.launchEnded(sessionId, "started");
     if (!l.held.length && !this.execs) return;
@@ -3510,7 +3683,12 @@ ${msg.text}`);
             this.notice(sessionId, this.m().reflectionInterrupted, "warning");
           }
         // A claimed review is never billed twice. Keep a saved verdict across a transport failure.
-        } else if (current() && this.store.get(sessionId)?.codexReview?.feedback === undefined) this.store.patch(sessionId, { codexReview: undefined });
+        } else if (current() && this.store.get(sessionId)?.codexReview?.feedback === undefined) {
+          // The judge died with no verdict: the review is closed, and the owner is told once, as for an interrupted
+          // correction. A stopped or stale review (the guards above) says nothing.
+          this.store.patch(sessionId, { codexReview: undefined });
+          if (this.running) this.notice(sessionId, this.m().reflectionNoVerdict, "warning");
+        }
       }
     } finally {
       if (this.codexReviews.get(sessionId) === cancellation) this.codexReviews.delete(sessionId);

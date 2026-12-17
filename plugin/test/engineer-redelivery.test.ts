@@ -14,6 +14,7 @@ const cleanups: (() => void)[] = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
 
 function fixture() {
+  const hubs: Hub[] = [];
   const dir = tempDir();
   const clock = manualClock();
   writeFileSync(join(dir, 'sessions.json'), JSON.stringify({ [SESSION]: { topicId: 12, title: 'project', project: 'project', enabled: true, cwd: dir } }));
@@ -25,7 +26,11 @@ function fixture() {
     prepare: async () => {},
     run: async (_id: string, key: string, text: string) => {
       actions.push(`codex:${key}:${text}`);
+      // As the real router does before a turn: the checkpoint says the turn was started, whatever becomes of it.
+      const checkpoint = { key, text, state: 'pending' as const };
+      hubs.at(-1)!['store'].patch(SESSION, { codexCheckpoint: checkpoint });
       if (codexFails) throw codexFails;
+      hubs.at(-1)!['store'].patch(SESSION, { codexCheckpoint: { ...checkpoint, state: 'complete' as const, answer: 'Codex response' } });
       return 'Codex response';
     },
     handoff: async () => 'Historical context, not a new instruction',
@@ -42,7 +47,6 @@ function fixture() {
     log: memLogger(), onExit() {}, engineerRouter: router, rigDir: '/unused-rig', hubCommit: () => 'invented-commit', repository: dir,
     findRig: () => '/bin/raf', runRig: async () => ({ code: 0, stdout: '{}', stderr: '' }),
   } as unknown as HubOptions;
-  const hubs: Hub[] = [];
   const start = () => { const hub = new Hub(options); hub['running'] = true; hubs.push(hub); return hub; };
   cleanups.push(() => { for (const hub of hubs) hub['running'] = false; clock.dispose(); rmSync(dir, { recursive: true, force: true }); });
   const message = (id: number, text: string) => ({ message_id: id, date: 1, chat: { id: -1001, type: 'supergroup' as const }, from: { id: 1234, is_bot: false, first_name: 'owner' }, message_thread_id: 12, is_topic_message: true as const, text });

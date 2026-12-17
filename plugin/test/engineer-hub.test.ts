@@ -174,7 +174,7 @@ test('stop closes Codex once and reports when the session is already stopped', a
   expect(f.texts.join('\n')).toContain('Native command output');
 });
 
-test('stopping an active Codex turn preserves its checkpoint and delivers the rest of the batch', async () => {
+test('stopping an active Codex turn preserves its checkpoint and delivers the batches queued behind it', async () => {
   const f = fixture();
   writeFileSync(join(f.dir, 'chief-engineer.json'), JSON.stringify({ version: 1, provider: 'codex' }));
   const firstStarted = Promise.withResolvers<void>();
@@ -198,7 +198,8 @@ test('stopping an active Codex turn preserves its checkpoint and delivers the re
   try {
     const first = f.message('First request');
     const second = f.message('Second request');
-    const batch = f.hub['queueBatch'](SESSION, f.api, [first, second]);
+    // Two quiet windows: the second batch waits in the queue behind the first turn.
+    const batch = Promise.all([f.hub['queueBatch'](SESSION, f.api, [first]), f.hub['queueBatch'](SESSION, f.api, [second])]);
     await firstStarted.promise;
     await f.command('/stop');
     await batch;
@@ -394,24 +395,38 @@ test('Codex /rename changes the native thread name and existing Telegram topic',
 test('regrouping retained Telegram messages never repeats a model action', async () => {
   const f = fixture();
   await f.command('/raf engineer codex');
-  const completed = new Set<string>();
+  // The real router and its checkpoints: the turn of a batch is one checkpoint, whatever messages come back for it.
   let executions = 0;
-  f.router.run = async (_id: string, key: string, _text: string) => {
-    if (!completed.has(key)) { completed.add(key); executions += _text.split('Inspect').length - 1; }
-    return 'Persisted answer';
-  };
-  const first = f.message('Inspect this file');
-  const second = f.message('Inspect that file');
-  const messages = [first, second];
-  await f.hub['sendBatch'](f.api, SESSION, messages, { messages, captured: false });
-  await f.hub['sendBatch'](f.api, SESSION, [second], { messages: [second], captured: false });
-  expect(executions).toBe(2);
+  const router = new EngineerRouter({
+    rigDir: f.dir, sessions: f.hub['store'],
+    createConversation: () => ({
+      start: async () => 'native-thread',
+      turn: async (text: string) => { executions += text.split('Inspect').length - 1; return 'Persisted answer'; },
+      interrupt: async () => {},
+      close: () => {},
+    }),
+  });
+  f.hub['engineers'] = router;
+  writeFileSync(join(f.dir, 'chief-engineer.json'), JSON.stringify({ version: 1, provider: 'codex' }));
+  try {
+    const first = f.message('Inspect this file');
+    const second = f.message('Inspect that file');
+    const messages = [first, second];
+    await f.hub['sendBatch'](f.api, SESSION, messages, { messages, captured: false });
+    expect(executions).toBe(2);
+    // Only part of the acknowledged batch comes back, alone and again together with a newer message.
+    await f.hub['sendBatch'](f.api, SESSION, [second], { messages: [second], captured: false });
+    const third = f.message('Inspect the third file');
+    await f.hub['sendBatch'](f.api, SESSION, [second, third], { messages: [second, third], captured: false });
+    expect(executions).toBe(3);
+  } finally { router.close(); }
 });
 
 test('Codex delivery after restart does not need or launch a Claude socket', async () => {
   const f = fixture();
   await f.command('/raf engineer codex');
   await f.hub['deliver'](f.api, SESSION, f.message('Inspect after reconnect'));
+  await f.clock.advance(1000);
   await Promise.all([...f.hub['batchSends'].values()]);
   expect(f.actions.filter(action => action.startsWith('codex:')).length).toBe(1);
   expect(f.hub['launches'].size).toBe(0);
@@ -428,6 +443,8 @@ test('Telegram intake remains free while Codex waits so owner approvals can arri
   try {
     await turn();
     expect(intakeFinished).toBe(true);
+    // The message waits for the quiet window of its batch, and then its turn runs while the intake stays free.
+    await f.clock.advance(1000);
     expect(f.hub['batchSends'].size).toBe(1);
   } finally { release(); await intake; await Promise.all([...f.hub['batchSends'].values()]); }
 });
@@ -481,6 +498,8 @@ test('Codex attaches photos to its own Telegram topic, but never the hub\'s stat
   f.hub['store'].patch(SESSION, { cwd: project });
   const photo = join(project, 'preview.png');
   writeFileSync(photo, 'image fixture');
+  writeFileSync(join(project, '.env'), 'TOKEN=1');
+  writeFileSync(join(f.dir, 'outbox.json'), '[]');
   const delivered: Array<{topic:number | undefined,name:string,kind:string,caption:string}> = [];
   f.api.sendFiles = async (_chat, topic, files, caption) => {
     delivered.push({topic,name:files[0]!.name,kind:files[0]!.kind,caption});
@@ -572,7 +591,7 @@ test('a topic shell command does not block Telegram intake while Codex waits on 
   let release!: () => void;
   f.router.run = async () => { await new Promise<void>(resolve => { release = resolve; }); return 'Finished'; };
   await f.hub['deliver'](f.api,SESSION,f.message('Ask first'));
-  await f.clock.advance(0);
+  await f.clock.advance(1000);
   let done = false;
   const shell = f.hub['processUpdate'](f.api, { update_id:1, message:f.message('/bash git status') }).then(() => { done = true; });
   try {

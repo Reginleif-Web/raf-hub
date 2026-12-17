@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { join } from 'node:path';
 import { en } from '../src/shared/i18n/en.ts';
 import { SESSION, TOPIC, type AskQuestion } from './engineer-fixture.ts';
 import { matrixFixture, otherOf, PROVIDERS, type Matrix, type Provider } from './engineer-matrix.ts';
@@ -183,7 +184,7 @@ for (const provider of PROVIDERS) {
       const hook = m.f.host.rig!;
       m.f.host.rig = async invocation => { if (invocation.argv.includes('engineer') && invocation.argv.includes(other)) await gate; return hook(invocation); };
       // No clock advance here: the switch has a deadline of its own on the manual clock.
-      await m.f.say(`/raf engineer ${other}`);
+      await m.f.post(`/raf engineer ${other}`);
       // The hub takes no message from Telegram until the switch is done, so the owner's message waits behind it.
       const saying = m.f.say('Inspect after the switch');
       await m.f.settle();
@@ -274,7 +275,9 @@ for (const provider of PROVIDERS) {
       expect(m.f.hub['terminalInbox']!.entries()).toEqual([]);
     });
 
-    test('a message whose connection died before the engineer read it stays in the inbox for the same engineer and is delivered once after a restart', async () => {
+    // One rule of retry for both engineers: a message the engine certainly did not read is given again, to the same
+    // engineer, when its connection comes back; one that may have been read is never run again.
+    test('a message whose connection died before the engineer read it is delivered once when the connection returns, to the same engineer', async () => {
       const m = make(provider);
       m.behave(async t => `Answer to ${t.text}`);
       m.claude.reads = false;
@@ -282,21 +285,182 @@ for (const provider of PROVIDERS) {
       m.f.host.startGate = new Promise<void>(resolve => { ready = resolve; });
       const owner = await m.say('Inspect the build');
       expect(m.runs).toEqual([]);
-      // The connection dies and comes back.
+      // The connection dies and comes back, with no restart of the hub in between.
       m.claude.reads = true;
       m.loseConnection();
       ready();
-      await m.reconnect();
-      expect(m.runs).toEqual([]);
+      await m.f.settle();
       expect(m.f.hub['terminalInbox']!.handedTo(owner.message_id)).toBe(provider);
-      await m.restart();
+      await m.reconnect();
       expect(m.runs.map(run => run.provider)).toEqual([provider]);
+      expect(m.runs[0].text).toContain('Inspect the build');
       expect(m.f.texts().filter(text => text === 'Answer to Inspect the build')).toHaveLength(1);
       expect(m.takenBy(other)).toEqual([]);
       expect(m.f.hub['terminalInbox']!.entries()).toEqual([]);
+      // Nothing is left to be delivered by a later restart.
+      await m.restart();
+      expect(m.runs).toHaveLength(1);
+      expect(m.f.texts().filter(text => text === 'Answer to Inspect the build')).toHaveLength(1);
+    });
+
+    test('a message that arrives while the earlier unread one waits goes behind it', async () => {
+      const m = make(provider);
+      m.behave(async t => `Answer to ${t.text}`);
+      m.claude.reads = false;
+      let ready!: () => void;
+      m.f.host.startGate = new Promise<void>(resolve => { ready = resolve; });
+      await m.say('First request');
+      m.claude.reads = true;
+      m.loseConnection();
+      ready();
+      await m.f.settle();
+      await m.say('Second request');
+      await m.f.clock.advance(60_000);
+      await m.f.settle();
+      // Each request is run once, the older one first (together with the newer one or before it).
+      const all = m.runs.map(run => run.text).join('\n---\n');
+      expect(all.split('First request').length - 1).toBe(1);
+      expect(all.split('Second request').length - 1).toBe(1);
+      expect(all.indexOf('First request')).toBeLessThan(all.indexOf('Second request'));
+      expect(m.takenBy(other)).toEqual([]);
+      expect(m.f.hub['terminalInbox']!.entries()).toEqual([]);
+    });
+
+    test('a message the engineer may have read is never run again when the connection returns, and the owner is told', async () => {
+      const m = make(provider);
+      // The Claude window wrote the message to its transcript and died before it reported `seen`; the Codex turn started.
+      m.claude.reports = false;
+      m.behave(async t => t.hang());
+      await m.say('Build it');
+      expect(m.runs).toHaveLength(1);
+      m.loseConnection();
+      m.behave(async t => `Answer to ${t.text}`);
+      await m.f.settle();
+      await m.reconnect();
+      expect(m.runs).toHaveLength(1);
+      expect(m.takenBy(other)).toEqual([]);
+      expect(failures(m)).toHaveLength(1);
+    });
+
+    // --- the owner is told when a turn is lost ----------------------------------------------------------------
+
+    test('the owner is told once when the connection dies in the middle of a turn', async () => {
+      const m = make(provider);
+      m.behave(async t => t.hang());
+      await m.say('Run the long task');
+      expect(failures(m)).toEqual([]);
+      m.loseConnection();
+      await m.f.settle();
+      expect(failures(m)).toHaveLength(1);
+      await m.reconnect();
+      expect(failures(m)).toHaveLength(1);
+    });
+
+    test('a connection lost between turns, and a turn the owner stops, say nothing', async () => {
+      const m = make(provider);
+      m.behave(async t => `Answer to ${t.text}`);
+      await m.say('Inspect the build');
+      m.loseConnection();
+      await m.f.settle();
+      expect(failures(m)).toEqual([]);
+      m.behave(async t => t.hang());
+      await m.say('Run the long task');
+      await m.say('/stop');
+      await m.f.settle();
+      expect(m.visible()).toContain(en.sessionEnded);
+      expect(failures(m)).toEqual([]);
+    });
+
+    // --- several messages in one quiet window -----------------------------------------------------------------
+
+    test('several messages sent in one quiet window are one request, in the order they were sent', async () => {
+      const m = make(provider);
+      m.behave(async t => `Answer to ${t.text.replace(/\s+/g, ' ')}`);
+      await m.f.post('First');
+      await m.f.post('Second');
+      await m.f.post('Third');
+      expect(m.runs).toEqual([]);
+      await m.f.clock.advance(60_000);
+      await m.f.settle();
+      expect(m.takenBy(provider)).toHaveLength(1);
+      const text = m.takenBy(provider)[0].text;
+      expect(text.indexOf('First')).toBeGreaterThanOrEqual(0);
+      expect(text.indexOf('Second')).toBeGreaterThan(text.indexOf('First'));
+      expect(text.indexOf('Third')).toBeGreaterThan(text.indexOf('Second'));
+      expect(m.f.texts()).toHaveLength(1);
+      expect(m.f.hub['terminalInbox']!.entries()).toEqual([]);
+      expect(m.takenBy(other)).toEqual([]);
+    });
+
+    test('messages sent in different quiet windows are different requests', async () => {
+      const m = make(provider);
+      m.behave(async t => `Answer to ${t.text}`);
+      await m.say('First');
+      await m.say('Second');
+      expect(m.takenBy(provider).map(t => t.text)).toEqual(['First', 'Second']);
+    });
+
+    test('a message still in its quiet window when the hub stops is delivered once, by that hub or the next, with no failure notice', async () => {
+      const m = make(provider);
+      m.behave(async t => `Answer to ${t.text}`);
+      await m.f.post('Inspect the build');
+      expect(m.runs).toEqual([]);
+      await m.f.hub.stop();
+      await m.restart();
+      expect(m.runs.map(run => run.provider)).toEqual([provider]);
+      // (A Claude window that answers after its hub is gone spools the text for the next one; the fake window does not.)
+      if (provider === 'codex') expect(m.f.texts().filter(text => text === 'Answer to Inspect the build')).toHaveLength(1);
+      expect(failures(m)).toEqual([]);
+      expect(m.f.hub['terminalInbox']!.entries()).toEqual([]);
+    });
+
+    test('a batch the engineer took and did not finish is not run a second time after a restart', async () => {
+      const m = make(provider);
+      m.behave(async t => t.hang());
+      await m.f.post('First');
+      await m.f.post('Second');
+      await m.f.clock.advance(60_000);
+      await m.f.settle();
+      expect(m.runs).toHaveLength(1);
+      m.behave(async t => `Answer to ${t.text}`);
+      await m.restart();
+      expect(m.runs).toHaveLength(1);
+      expect(m.takenBy(other)).toEqual([]);
+    });
+
+    // --- file attachments -------------------------------------------------------------------------------------
+
+    test('any file the process can read may be attached, except the hub\'s state and secret files, links resolved first', async () => {
+      const m = make(provider);
+      m.outside('shared/report.txt');
+      const allowed = [m.file('preview.png'), m.file('docs/notes.txt'), m.outside('report.txt'), m.state('inbox/photo.jpg'), join(m.link('shared', join(m.elsewhere, 'shared')), 'report.txt')];
+      const refused = [
+        m.file('.env'), m.file('.env.local'), m.file('.git/config'), m.file('tools/.ssh/id_rsa'), m.file('.claude/settings.json'), m.file('.codex/auth.json'),
+        m.outside('.aws/credentials'), m.outside('.ssh/id_rsa'),
+        m.state('sessions.json'), m.state('.env'), m.state('outbox-files/old.png'),
+        // The link has an innocent name; the file behind it does not.
+        join(m.link('mirror', m.f.dir), 'sessions.json'),
+        join(m.link('keys', join(m.elsewhere, '.ssh')), 'id_rsa'),
+      ];
+      const results: Record<string, boolean> = {};
+      let finished!: () => void;
+      const done = new Promise<void>(resolve => { finished = resolve; });
+      m.behave(async t => {
+        for (const path of [...allowed, ...refused]) results[path] = (await t.sendFile(path)).refused;
+        finished();
+        return 'Done';
+      });
+      await m.say('Send the files');
+      await done;
+      await m.f.settle();
+      expect(allowed.filter(path => results[path])).toEqual([]);
+      expect(refused.filter(path => !results[path])).toEqual([]);
+      expect(m.attached.map(a => a.name).sort()).toEqual(['notes.txt', 'photo.jpg', 'preview.png', 'report.txt', 'report.txt'].sort());
     });
   });
 }
+
+const failures = (m: Matrix) => m.visible().filter(text => text.startsWith(en.engineerFailure({ reason: '' })));
 
 // What the owner sees is the same on both engineers: the same messages in the same order for the same scenario.
 describe('the owner sees the same topic whichever engineer works', () => {

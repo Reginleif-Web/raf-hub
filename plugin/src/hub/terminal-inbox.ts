@@ -61,6 +61,10 @@ export class TerminalInbox {
     }
     return undefined;
   }
+  // The messages of a session that were handed to the engineer and are not seen yet.
+  handed(session: string, engineer: Engineer): Message[] {
+    return (this.pending[session] ?? []).filter(message => message.handedTo === engineer).map(({ handedTo: _handedTo, ...message }) => message as Message);
+  }
   hand(ids: readonly number[], engineer: Engineer): void {
     const handed = new Set(ids);
     let changed = false;
