@@ -1,8 +1,8 @@
 // Static checks of the service install scripts: they cannot run on Windows, the container run (scripts/test-systemd.sh)
 // covers their behaviour. These keep the contract of the spec's Linux and hub-managed service sections from drifting.
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "fs";
-import { join, resolve } from "path";
+import { existsSync, readFileSync } from "fs";
+import { dirname, join, resolve } from "path";
 import { must } from "./helpers.ts";
 
 const SCRIPTS = resolve(import.meta.dir, "..", "..", "scripts");
@@ -94,10 +94,21 @@ describe("Windows task scripts", () => {
   });
 });
 
+// The bash that parses the scripts. On Windows PATH may list WSL's bash.exe (it has no /bin/bash) before Git Bash, so
+// Git Bash is taken from the git install: git.exe sits in <root>\cmd (or <root>\bin), bash.exe in <root>\bin.
+export function bashPath(which: (name: string) => string | null = Bun.which, windows = process.platform === "win32", exists: (path: string) => boolean = existsSync): string {
+  if (windows) {
+    const git = which("git");
+    const candidate = git ? join(dirname(dirname(git)), "bin", "bash.exe") : undefined;
+    if (candidate && exists(candidate)) return candidate;
+  }
+  return must(which("bash"));
+}
+
 describe("shell syntax", () => {
   for (const name of ["install-hub-service.sh", "run-hub-service.sh", "uninstall-hub-service.sh", "test-systemd.sh"]) {
     test(`${name} parses`, () => {
-      const result = Bun.spawnSync([must(Bun.which("bash")), "-n", join(SCRIPTS, name)]);
+      const result = Bun.spawnSync([bashPath(), "-n", join(SCRIPTS, name)]);
       expect(result.stderr.toString()).toBe("");
       expect(result.exitCode).toBe(0);
     });
