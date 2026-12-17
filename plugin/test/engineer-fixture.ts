@@ -35,6 +35,8 @@ export type TurnContext = {
   item(item: Record<string, unknown>): void;
   /** The model calls the RAF Telegram tool tg_ask_user; resolves with the MCP result. */
   ask(questions: AskQuestion[]): Promise<{ isError?: boolean; text: string; answer?: any }>;
+  /** The model calls the RAF Telegram tool tg_send_file; resolves with the MCP result. */
+  sendFiles(paths: string[], caption?: string): Promise<{ isError?: boolean; text: string }>;
   /** The app-server forwards its native question request to the client. */
   native(questions: { id: string; header: string; question: string; options: AskOption[] }[]): Promise<CodexQuestionAnswers>;
 };
@@ -43,13 +45,14 @@ export type Script = (context: TurnContext) => Promise<string>;
 class ScriptedCodex implements EngineerConversation {
   private active?: AbortController;
   private closed = false;
-  constructor(private readonly options: CodexConversationOptions, private readonly host: { script: Script; hub: () => Hub; turns: number; conversations: ScriptedCodex[]; startGate?: Promise<void> | undefined }) {}
+  constructor(private readonly options: CodexConversationOptions, private readonly host: { script: Script; hub: () => Hub; turns: number; images: (readonly string[])[]; conversations: ScriptedCodex[]; startGate?: Promise<void> | undefined }) {}
   async start(): Promise<string> { await this.host.startGate; return 'thread-1'; }
-  async turn(text: string, _images?: readonly string[], report?: (turn: CodexTurnReport) => void, commentary?: (itemId: string, text: string) => void): Promise<string> {
+  async turn(text: string, images?: readonly string[], report?: (turn: CodexTurnReport) => void, commentary?: (itemId: string, text: string) => void): Promise<string> {
     if (this.closed) throw new Error('Codex conversation is not connected');
     const abort = new AbortController();
     this.active = abort;
     const turnId = `turn-${++this.host.turns}`;
+    this.host.images.push(images ?? []);
     const items: Record<string, unknown>[] = [];
     let commentaries = 0;
     const mcp = this.options.telegramMcp;
@@ -72,6 +75,15 @@ class ScriptedCodex implements EngineerConversation {
         let answer: unknown;
         if (!result.isError) { try { answer = JSON.parse(body); } catch { /* not JSON */ } }
         return { ...(result.isError ? { isError: true } : {}), text: body, answer };
+      },
+      sendFiles: async (paths, caption) => {
+        const response = await this.host.hub()['codexFilesRequest'](new Request('http://127.0.0.1/engineer/files', {
+          method: 'POST', signal: abort.signal,
+          headers: { Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json', ...mcp?.http_headers },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'tg_send_file', arguments: { paths, ...(caption ? { caption } : {}) } } }),
+        }));
+        const result = (await response.json()).result;
+        return { ...(result.isError ? { isError: true } : {}), text: result.content?.[0]?.text as string };
       },
       native: async questions => {
         const request: CodexOwnerRequest = { requestId: `request-${++commentaries}`, method: 'item/tool/requestUserInput', threadId: 'thread-1', turnId, params: { questions }, signal: abort.signal };
@@ -112,6 +124,10 @@ export function engineerFixture(options: EngineerFixtureOptions = {}) {
     script: (async () => 'answer') as Script,
     reflect: (async () => ({ code: 0, stdout: '', stderr: '' })) as (input: any, signal: AbortSignal | undefined) => Promise<{ code: number; stdout: string; stderr: string }>,
     turns: 0,
+    /** The image paths each turn was given, in turn order. */
+    images: [] as (readonly string[])[],
+    /** Answers a `raf` call before the fixture's own handling (the Claude session calls: stop, run); undefined passes it on. */
+    rig: undefined as ((invocation: RigInvocation) => { code: number; stdout: string; stderr: string } | undefined | Promise<{ code: number; stdout: string; stderr: string } | undefined>) | undefined,
     conversations: [] as ScriptedCodex[],
     hub: () => hub,
     /** While set, a conversation that is starting waits for it (the connection is not ready yet). */
@@ -147,6 +163,8 @@ export function engineerFixture(options: EngineerFixtureOptions = {}) {
         events.push('judge');
         return host.reflect(input, signal);
       }
+      const handled = await host.rig?.(invocation);
+      if (handled) return handled;
       const at = invocation.argv.indexOf('engineer');
       const next = invocation.argv[at + 1];
       if (at >= 0 && (next === 'codex' || next === 'claude')) setProvider(next);
