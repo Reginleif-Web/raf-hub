@@ -4,7 +4,13 @@ import { z } from "zod";
 import type { Message } from "./telegram.ts";
 import { parseRecord } from "../transcript/parse.ts";
 
-const schema = z.record(z.string(), z.array(z.object({ message_id: z.number().int(), date: z.number(), chat: z.object({ id: z.number(), type: z.enum(["private", "group", "supergroup", "channel"]) }).loose() }).loose()));
+// The chief engineer a message was handed to. A message handed to one engineer counts as delivered for the topic:
+// the other engineer never gets it again as a fresh command.
+export type Engineer = "claude" | "codex";
+const engineerSchema = z.enum(["claude", "codex"]);
+type Stored = Message & { handedTo?: Engineer };
+
+const schema = z.record(z.string(), z.array(z.object({ message_id: z.number().int(), date: z.number(), handedTo: engineerSchema.optional(), chat: z.object({ id: z.number(), type: z.enum(["private", "group", "supergroup", "channel"]) }).loose() }).loose()));
 
 // The transcript is the durable acknowledgement if the hub died before it
 // received `seen`. Tool output and quoted tags are not acknowledgements.
@@ -33,17 +39,39 @@ export function transcriptMessageIds(text: string, group: string): number[] {
 // Telegram updates are acknowledged before a window necessarily exists.
 // Retain startup messages until the plugin reports that the agent saw them.
 export class TerminalInbox {
-  private pending: Record<string, Message[]> = {};
+  private pending: Record<string, Stored[]> = {};
   constructor(private file: string) {
-    try { this.pending = schema.parse(JSON.parse(readFileSync(file, "utf8"))) as Record<string, Message[]>; }
+    try { this.pending = schema.parse(JSON.parse(readFileSync(file, "utf8"))) as Record<string, Stored[]>; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   }
-  entries(): [string, Message[]][] { return Object.entries(this.pending).map(([sid, messages]) => [sid, [...messages]]); }
+  entries(): [string, Message[]][] {
+    return Object.entries(this.pending).map(([sid, messages]) => [sid, messages.map(({ handedTo: _handedTo, ...message }) => message as Message)]);
+  }
   add(session: string, message: Message): void {
     const messages = this.pending[session] ?? [];
     if (messages.some(known => known.message_id === message.message_id)) return;
     this.pending[session] = [...messages, message].sort((a, b) => a.message_id - b.message_id);
     this.save();
+  }
+  // The engineer the message was last handed to; none while it was handed to nobody.
+  handedTo(id: number): Engineer | undefined {
+    for (const messages of Object.values(this.pending)) {
+      const found = messages.find(message => message.message_id === id);
+      if (found) return found.handedTo;
+    }
+    return undefined;
+  }
+  hand(ids: readonly number[], engineer: Engineer): void {
+    const handed = new Set(ids);
+    let changed = false;
+    for (const messages of Object.values(this.pending)) {
+      for (const message of messages) {
+        if (!handed.has(message.message_id) || message.handedTo === engineer) continue;
+        message.handedTo = engineer;
+        changed = true;
+      }
+    }
+    if (changed) this.save();
   }
   seen(ids: readonly number[]): void {
     const seen = new Set(ids);

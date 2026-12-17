@@ -495,7 +495,8 @@ export class Hub {
         this.terminalInbox.seen(seen);
         const acknowledged = new Set(seen);
         const allowed = messages.filter(message => !acknowledged.has(message.message_id) && String(message.chat.id) === cfg.groupId && cfg.allowFrom.includes(String(message.from?.id)));
-        if (allowed.length) this.retained.set(sid, allowed.map(message => ({ message })));
+        const owed = this.withoutHandedOver(sid, allowed);
+        if (owed.length) this.retained.set(sid, owed.map(message => ({ message })));
       }
     }
     this.rig = new Rig({ find: opts.findRig ?? (() => opts.rigDir ? findRig(opts.platform ?? PLATFORM) : undefined), platform: opts.platform ?? PLATFORM,
@@ -2372,6 +2373,8 @@ ${msg.text}`);
     }
     // Kept in the inbox until the answer is out (answerPoll) or the poll ends.
     p.heldIds = [...(p.heldIds ?? []), ...g.messages.map(m => m.message_id)];
+    // The answer words belong to the engineer that asked: the other one never takes them as a command.
+    this.terminalInbox?.hand(g.messages.map(m => m.message_id), p.codexTurnKey ? "codex" : "claude");
     await this.answerPoll(p, g.parts.join("\n\n"));
   }
 
@@ -2386,6 +2389,27 @@ ${msg.text}`);
 
   private assertDeliveryOpen(): void {
     if (this.deliveryClosed) throw new DeliveryClosedError("the hub has stopped");
+  }
+
+  // A message handed to one chief engineer counts as delivered for the topic, whatever became of the turn: a restart
+  // or a switch never gives it to the other engineer as a fresh command. Those messages are taken off the inbox here.
+  // What the first engineer had of them reaches the other only as untrusted history (the next handoff).
+  private withoutHandedOver(sessionId: string, messages: Message[]): Message[] {
+    const inbox = this.terminalInbox;
+    if (!inbox) return messages;
+    let current: "claude" | "codex" | undefined;
+    try { current = this.engineers?.provider(); } catch { return messages; }
+    if (!current) return messages;
+    const kept: Message[] = [];
+    for (const message of messages) {
+      const to = inbox.handedTo(message.message_id);
+      if (!to || to === current) { kept.push(message); continue; }
+      this.log.info(`message ${message.message_id} of session ${sessionId} was handed to ${to}: not given to ${current} again`);
+      inbox.seen([message.message_id]);
+      this.deliveredItems.add(message);
+      if (to === "codex" && this.store.get(sessionId)) this.store.patch(sessionId, { claudeHandoffPending: true });
+    }
+    return kept;
   }
 
   // A topic message joins the session's waiting batch; a "!" message sends it
@@ -2457,6 +2481,8 @@ ${msg.text}`);
   // in the text.
   private async sendBatch(api: TelegramApi, sessionId: string, messages: Message[], entry: QueuedBatch): Promise<void> {
     if (this.engineerSwitchDone) await this.engineerSwitchDone;
+    messages = this.withoutHandedOver(sessionId, messages);
+    if (!messages.length) return;
     try {
       if (this.engineers?.provider() === "codex") {
         this.codexRunning.add(sessionId);
@@ -2467,6 +2493,9 @@ ${msg.text}`);
           for (const message of messages) {
             this.codexReviews.get(sessionId)?.abort();
             const key = String(message.message_id);
+            // From here the message is Codex's, however the turn ends: a failed turn keeps its checkpoint, and Claude
+            // never gets the message as a command (see withoutHandedOver).
+            this.terminalInbox?.hand([message.message_id], "codex");
             const images: string[] = [];
             const content = await this.itemContent(api, isInterrupt(message) ? withoutInterrupt(message) : message, images);
             this.codexImages.set(sessionId, new Set(images));
@@ -2528,6 +2557,7 @@ ${msg.text}`);
       if (this.rerouteBatch(sessionId, ws, messages)) return;
       if (ws.data.reportsSeen) this.reactLater(first.message_id);
       await this.sendEngineerInbound(ws, sessionId, { type: "inbound", content, meta, ...flag });
+      this.terminalInbox?.hand(ids, "claude");
       if (!ws.data.reportsSeen) this.terminalInbox?.seen(messages.map(message => message.message_id));
       for (const message of messages) this.deliveredItems.add(message);
       this.log.info(`message ${first.message_id} in topic ${first.message_thread_id} → session ${sessionId}: ${shapeOf(first, content)}`);
@@ -2546,6 +2576,7 @@ ${msg.text}`);
       if (this.batchIds.size > MAX_BATCH_IDS && !oldest.done) this.batchIds.delete(oldest.value);
     }
     await this.sendEngineerInbound(ws, sessionId, { type: "inbound", content, meta: { ...baseMeta(first), message_ids: ids.join(",") }, ...flag });
+    this.terminalInbox?.hand(ids, "claude");
     if (!ws.data.reportsSeen) this.terminalInbox?.seen(messages.map(message => message.message_id));
     for (const message of messages) this.deliveredItems.add(message);
     this.log.info(`messages ${ids.join(", ")} in topic ${first.message_thread_id} → session ${sessionId}: ${messages.map(kindOfMessage).join(", ")}, ${content.length} chars`);
