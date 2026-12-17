@@ -22,6 +22,8 @@ export type SessionRecord = {
   codexThreadId?: string;
   codexMode?: 'default' | 'plan';
   codexAutocompact?: number;
+  // The last model, context size and account limits read from the thread, for /info while no process of it runs.
+  codexStatus?: CodexStoredStatus;
   codexContextImported?: boolean;
   codexClaudeHistoryHash?: string;
   claudeHandoffPending?: boolean;
@@ -46,6 +48,19 @@ export type SessionRecord = {
   renewedTo?: string;
 };
 
+export type CodexStoredStatus = {
+  at: string;
+  model?: string;
+  tokens?: { used: number; window: number | null };
+  limits?: { windowMinutes: number; usedPercent: number; resetsAt: string | null }[];
+  limitsAt?: string;
+};
+const codexStatusSchema = z.object({
+  at: z.string(), model: z.string().optional(),
+  tokens: z.object({ used: z.number(), window: z.number().nullable() }).optional(),
+  limits: z.array(z.object({ windowMinutes: z.number(), usedPercent: z.number(), resetsAt: z.string().nullable() })).optional(),
+  limitsAt: z.string().optional(),
+});
 export type CodexCheckpoint = { key: string; text: string; state: "pending" | "complete"; answer?: string; deferred?: boolean };
 export type CodexPollAnswers = { turnKey: string; answers: Record<string, string>; complete?: boolean };
 export type CodexPendingReview = {
@@ -72,6 +87,7 @@ const dataSchema: z.ZodType<Record<string, SessionRecord>> = z.record(
     codexThreadId: z.string().optional(),
     codexMode: z.enum(['default', 'plan']).optional(),
     codexAutocompact: z.number().int().positive().optional(),
+    codexStatus: codexStatusSchema.optional(),
     codexContextImported: z.boolean().optional(),
     codexClaudeHistoryHash: z.string().optional(),
     claudeHandoffPending: z.boolean().optional(),

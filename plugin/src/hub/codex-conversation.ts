@@ -9,11 +9,21 @@ export type CodexApprovalDecision = 'allow' | 'deny';
 export type CodexQuestionAnswers = Record<string, { answers: string[] }>;
 export type CodexSendFiles = { paths: string[]; caption?: string; as_document?: boolean };
 export type CodexMode = 'default' | 'plan';
+export type CodexLimit = { windowMinutes: number; usedPercent: number; resetsAt: string | null };
+export type CodexTokens = { used: number; window: number | null };
 export type CodexStatus = {
   threadId: string; cwd: string; model?: string; active: boolean;
-  tokens?: { used: number; window: number | null };
-  limits?: { windowMinutes: number; usedPercent: number; resetsAt: string | null }[];
+  tokens?: CodexTokens;
+  limits?: CodexLimit[];
+  /** Why the account limits could not be read; the rest of the status is still real. */
+  limitsError?: string;
+  /** The autocompact threshold the hub set for this thread, when it set one. */
+  autocompact?: number;
+  /** When the figures were read, for a status the hub shows without a running conversation. */
+  lastKnown?: { at: string; limitsAt?: string };
 };
+/** Context size before a compaction and the size the app-server reported after it; a missing figure was never reported. */
+export type CodexCompaction = { before?: number; after?: number };
 export type CodexTerminal = { active: boolean; output?: string };
 // Keep the newest command activity within one Telegram message after adding labels.
 const TERMINAL_TAIL_CHARS = 3000;
@@ -65,7 +75,11 @@ export class CodexConversation {
   private collaborationMode: CodexMode = 'default';
   private tokenUsage?: CodexStatus['tokens'];
   private terminalOutput = '';
-  private activeCompaction?: { confirmed: boolean; failure?: string };
+  private activeCompaction?: { confirmed: boolean; failure?: string; usageSeen: boolean };
+  /** The thread's own file, the provider that serves it and its name, as the app-server reported them when the thread opened. */
+  rolloutPath?: string;
+  modelProvider?: string;
+  threadName?: string;
   constructor(private readonly options: CodexConversationOptions = {}) {
     this.timers = options.timers ?? realTimers;
     this.limit = options.maxBufferBytes ?? 8 * 1024 * 1024;
@@ -100,20 +114,31 @@ export class CodexConversation {
       this.model = typeof result.model === 'string' ? result.model : undefined;
       this.reasoningEffort = typeof result.reasoningEffort === 'string' ? result.reasoningEffort : null;
       this.collaborationMode = result.collaborationMode?.mode === 'plan' ? 'plan' : 'default';
+      this.rolloutPath = typeof result.thread.path === 'string' ? result.thread.path : undefined;
+      this.modelProvider = typeof result.modelProvider === 'string' ? result.modelProvider : undefined;
+      this.threadName = typeof result.thread.name === 'string' ? result.thread.name : undefined;
       await this.options.onThreadId?.(this.threadId!);
       if (this.closed) throw new Error('Codex conversation closed during startup');
       this.ready = true;
       return this.threadId!;
     } catch (error) { this.fail(error instanceof Error ? error : new Error(String(error))); throw error; }
   }
-  compact(): Promise<void> {
+  /** The context size the app-server last reported for this thread (replayed when a thread is resumed). */
+  tokens(): CodexTokens | undefined { return this.tokenUsage; }
+  /**
+   * The call succeeding says nothing about the context, so the sizes are what the app-server reports: the size known
+   * when the compaction began, and the size of the last usage update that came during it (the first one is the
+   * compaction request itself; Codex recomputes the context after it). No update during it leaves `after` unknown.
+   */
+  compact(): Promise<CodexCompaction> {
     const run = this.queue.then(async () => {
       if (!this.ready || this.closed) throw new Error('Codex conversation is not connected');
       let resolve!: (value: string) => void, reject!: (error: Error) => void;
       const completion = new Promise<string>((yes, no) => { resolve = yes; reject = no; });
       const observed = completion.then(() => undefined, error => error as Error);
       const active: ActiveTurn = { texts: new Map(), resolve, reject, abort: new AbortController() };
-      const state: NonNullable<CodexConversation['activeCompaction']> = { confirmed: false };
+      const state: NonNullable<CodexConversation['activeCompaction']> = { confirmed: false, usageSeen: false };
+      const before = this.tokenUsage?.used;
       this.active = active;
       this.activeCompaction = state;
       try {
@@ -121,6 +146,7 @@ export class CodexConversation {
         const error = await observed;
         if (error) throw error;
         if (state.failure || !state.confirmed) throw new Error(state.failure ?? 'Codex did not confirm a completed compaction');
+        return { ...(before !== undefined ? { before } : {}), ...(state.usageSeen && this.tokenUsage ? { after: this.tokenUsage.used } : {}) };
       } catch (error) {
         if (this.active === active) this.finishTurn(error instanceof Error ? error : new Error(String(error)));
         throw error;
@@ -144,13 +170,14 @@ export class CodexConversation {
   }
   async info(): Promise<CodexStatus> {
     if (!this.ready || !this.threadId) throw new Error('Codex conversation is not connected');
-    const account = await this.request('account/rateLimits/read', {}).catch(() => undefined);
+    let limitsError: string | undefined;
+    const account = await this.request('account/rateLimits/read', {}).catch(error => { limitsError = error instanceof Error ? error.message.slice(0, 200) : 'unknown'; return undefined; });
     const limits = [account?.rateLimits?.primary, account?.rateLimits?.secondary].flatMap(window => {
       if (typeof window?.windowDurationMins !== 'number' || typeof window.usedPercent !== 'number') return [];
       const reset = typeof window.resetsAt === 'number' ? new Date(window.resetsAt * 1000) : undefined;
       return [{ windowMinutes: window.windowDurationMins, usedPercent: window.usedPercent, resetsAt: reset && Number.isFinite(reset.getTime()) ? reset.toISOString() : null }];
     });
-    return { threadId: this.threadId, cwd: this.cwd, model: this.model, active: Boolean(this.active), tokens: this.tokenUsage, limits: account ? limits : undefined };
+    return { threadId: this.threadId, cwd: this.cwd, model: this.model, active: Boolean(this.active), tokens: this.tokenUsage, limits: account ? limits : undefined, ...(limitsError ? { limitsError } : {}) };
   }
   terminal(): CodexTerminal {
     return { active: Boolean(this.active), output: this.terminalOutput };
@@ -158,7 +185,10 @@ export class CodexConversation {
   private observeStatus(method: string, p: Json): void {
     if (method === 'thread/tokenUsage/updated') {
       const usage = p.tokenUsage;
-      if (typeof usage?.last?.totalTokens === 'number') this.tokenUsage = { used: usage.last.totalTokens, window: typeof usage.modelContextWindow === 'number' ? usage.modelContextWindow : null };
+      if (typeof usage?.last?.totalTokens === 'number') {
+        this.tokenUsage = { used: usage.last.totalTokens, window: typeof usage.modelContextWindow === 'number' ? usage.modelContextWindow : null };
+        if (this.activeCompaction) this.activeCompaction.usageSeen = true;
+      }
       return;
     }
     if (!this.active?.id || (p.turnId ?? p.turn?.id) !== this.active.id) return;

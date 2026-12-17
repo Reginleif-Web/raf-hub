@@ -1,30 +1,58 @@
-import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { closeSync, constants as fsConstants, copyFileSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync } from 'node:fs';
+import { basename, isAbsolute, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { CodexConversation, type CodexConversationOptions, type CodexOwnerRequest, type CodexQuestionAnswers, type CodexTurnReport } from './codex-conversation';
 import type { CodexCheckpoint, SessionRecord } from './sessions';
-import type { CodexMode, CodexStatus, CodexTerminal } from './codex-conversation';
+import type { CodexCompaction, CodexMode, CodexStatus, CodexTerminal, CodexTokens } from './codex-conversation';
 
 // Same diagnostic transcript-tail boundary as terminal/state: read at most one MiB.
 const HISTORY_BYTES = 1024 * 1024;
+// A cleanup keeps this many thread-file copies per session, the newest ones (the Claude cleanup keeps three undo files).
+const BACKUPS_KEPT = 3;
+// Codex caps model_auto_compact_token_limit at 90% of the context window: with a limit of 10M, a turn that ended over
+// 90% of the window still compacted (probe codex-app-server.probe.test.ts, installed Codex 0.172.0).
+const AUTOCOMPACT_CAP_PERCENT = 90;
 export interface EngineerConversation {
   start(options: { cwd: string; threadId?: string; config?: Record<string, unknown> }): Promise<string>;
   turn(text: string, images?: readonly string[], report?: (turn: CodexTurnReport) => void,
     commentary?: (itemId: string, text: string) => void): Promise<string>;
-  compact?(): Promise<void>;
+  compact?(): Promise<CodexCompaction | void>;
   rename?(name: string): Promise<void>;
   mode?(requested?: CodexMode): Promise<CodexMode>;
   info?(): Promise<CodexStatus>;
   terminal?(): CodexTerminal;
+  tokens?(): CodexTokens | undefined;
+  /** The thread's own file, the provider serving it: what a cleanup backs up and what decides if compaction is remote. */
+  rolloutPath?: string;
+  modelProvider?: string;
   interrupt(): Promise<void>;
   close(): void;
   busy?(): boolean;
 }
 export type EngineerCompact = { cleanup?: boolean; prompt?: string; window?: string };
+export type EngineerCompactResult = CodexCompaction & {
+  /** Where the copy of the thread file made before a cleanup lives. */
+  backup?: string;
+  /** The Codex process of the session was closed; the same thread resumes with the next message. */
+  released?: boolean;
+  /** The compaction ran on OpenAI's servers, which ignore custom instructions; absent when the provider is unknown. */
+  remote?: boolean;
+  /** An autocompact threshold set (null: removed) and the limit Codex really applies. */
+  window?: { requested: number | null; effective?: number };
+};
+/** The cleanup compaction ran but did not shrink the context, or did not say it did: nothing was released. */
+export class CodexCleanupRefused extends Error {
+  constructor(readonly before: number | undefined, readonly after: number | undefined, readonly backup: string) { super('Codex cleanup refused: compaction did not shrink the context'); }
+}
+/** The cleanup compaction failed: the thread stays connected and unchanged, the backup stays where it was made. */
+export class CodexCleanupFailed extends Error {
+  constructor(message: string, readonly backup: string, options?: { cause: unknown }) { super(message, options); }
+}
 export type EngineerRouterOptions = {
   rigDir: string;
   sessions: { get(id: string): SessionRecord | undefined; patch(id: string, fields: Partial<SessionRecord>): void };
   createConversation?: (options: CodexConversationOptions, sessionId: string) => EngineerConversation;
+  clock?: () => number;
 
   onQuestion?: (sessionId: string, request: CodexOwnerRequest) => Promise<CodexQuestionAnswers>;
 };
@@ -206,34 +234,88 @@ export class EngineerRouter {
       try { return await work; } finally { if(this.queues.get(sessionId)===work)this.queues.delete(sessionId); }
     });
   }
-  compact(sessionId: string, input: EngineerCompact): Promise<void> {
+  /**
+   * The compaction's own success says nothing about the context, so the result carries the sizes the app-server
+   * reported. A cleanup is the stronger contract: the thread file is copied first, and only a compaction that is
+   * reported to have shrunk the context releases the process; any other end keeps the thread connected and unchanged.
+   */
+  compact(sessionId: string, input: EngineerCompact): Promise<EngineerCompactResult> {
     return this.schedule(sessionId, async epoch => {
       if (input.window !== undefined) {
         const window = input.window === 'auto' ? null : Number(input.window);
         if (window !== null && (!Number.isSafeInteger(window) || window <= 0)) throw new Error('Invalid Codex autocompact window');
         this.dropConnection(sessionId);
         try {
-          await this.connect(sessionId, epoch, { window });
+          const client = await this.connect(sessionId, epoch, { window });
           this.valid(epoch);
           this.options.sessions.patch(sessionId, { codexAutocompact: window ?? undefined });
+          if (window === null) return { window: { requested: null } };
+          const size = client.tokens?.()?.window ?? this.record(sessionId).codexStatus?.tokens?.window ?? null;
+          return { window: { requested: window, ...(size === null ? {} : { effective: Math.min(window, Math.floor(size * AUTOCOMPACT_CAP_PERCENT / 100)) }) } };
         } catch (error) {
           if (!epoch.cancellation) this.dropConnection(sessionId);
           throw error;
         }
-        return;
       }
       if (input.prompt) this.dropConnection(sessionId);
+      let backup: string | undefined;
       try {
         const client = await this.connect(sessionId, epoch, { prompt: input.prompt });
         if (!client.compact) throw new Error('The Codex connection cannot compact its thread');
-        await client.compact();
+        if (input.cleanup) backup = this.backupThread(sessionId, client);
+        let compaction: CodexCompaction;
+        try { compaction = (await client.compact()) ?? {}; }
+        catch (error) {
+          if (backup && !epoch.cancellation) throw new CodexCleanupFailed(error instanceof Error ? error.message : String(error), backup, { cause: error });
+          throw error;
+        }
         this.valid(epoch);
-        if (input.cleanup) this.dropConnection(sessionId);
+        this.rememberStatus(sessionId, client);
+        const remote = input.prompt && client.modelProvider !== undefined ? client.modelProvider === 'openai' : undefined;
+        const result: EngineerCompactResult = { ...compaction, ...(remote !== undefined ? { remote } : {}) };
+        if (!input.cleanup) return result;
+        if (compaction.before === undefined || compaction.after === undefined || compaction.after >= compaction.before) throw new CodexCleanupRefused(compaction.before, compaction.after, backup!);
+        this.pruneBackups(sessionId);
+        this.dropConnection(sessionId);
+        return { ...result, backup, released: true };
       } finally {
         // The extra instructions belong to this compaction only.
         if (input.prompt && !epoch.cancellation) this.dropConnection(sessionId);
       }
     });
+  }
+  private backupDir(sessionId: string): string {
+    if (!/^[\w-]+$/.test(sessionId)) throw new Error('Invalid session id for a backup');
+    return join(this.options.rigDir, 'codex-backups', sessionId);
+  }
+  private backupThread(sessionId: string, client: EngineerConversation): string {
+    const source = client.rolloutPath;
+    if (!source) throw new Error('Cleanup needs the Codex thread file to back up, and the app-server did not report it; nothing was compacted');
+    const dir = this.backupDir(sessionId);
+    const target = join(dir, `${new Date((this.options.clock ?? Date.now)()).toISOString().replace(/[:.]/g, '-')}-${basename(source)}`);
+    try { mkdirSync(dir, { recursive: true }); copyFileSync(source, target, fsConstants.COPYFILE_EXCL); }
+    catch (error) { throw new Error(`Cleanup could not back up the Codex thread file (${error instanceof Error ? error.message : String(error)}); nothing was compacted`); }
+    return target;
+  }
+  private pruneBackups(sessionId: string): void {
+    const dir = this.backupDir(sessionId);
+    const names = readdirSync(dir).sort();
+    for (const name of names.slice(0, Math.max(0, names.length - BACKUPS_KEPT))) rmSync(join(dir, name), { force: true });
+  }
+  // Diagnostic only: what /info can show while no process of the session runs. A failed write never fails the work.
+  private rememberStatus(sessionId: string, client: EngineerConversation, status?: Pick<CodexStatus, 'model' | 'limits'>): void {
+    try {
+      const tokens = client.tokens?.();
+      if (!tokens && !status) return;
+      const at = new Date((this.options.clock ?? Date.now)()).toISOString();
+      const previous = this.options.sessions.get(sessionId)?.codexStatus;
+      this.options.sessions.patch(sessionId, { codexStatus: {
+        ...previous, at,
+        ...(tokens ? { tokens } : {}),
+        ...(status?.model ? { model: status.model } : {}),
+        ...(status?.limits ? { limits: status.limits, limitsAt: at } : {}),
+      } });
+    } catch { /* the status is a convenience */ }
   }
   mode(sessionId: string, requested?: CodexMode): Promise<CodexMode> {
     return this.schedule(sessionId, async epoch => {
@@ -255,14 +337,21 @@ export class EngineerRouter {
   }
   async info(sessionId: string): Promise<CodexStatus> {
     const record = this.record(sessionId);
+    const autocompact = record.codexAutocompact ? { autocompact: record.codexAutocompact } : {};
+    // A released session is not restarted for /info: its last known figures are shown, dated.
     if (!this.connections.has(sessionId) && record.codexThreadId && record.cwd) {
-      return { threadId: record.codexThreadId, cwd: record.cwd, active: false };
+      const known = record.codexStatus;
+      return { threadId: record.codexThreadId, cwd: record.cwd, active: false, ...autocompact,
+        ...(known ? { ...(known.model ? { model: known.model } : {}), ...(known.tokens ? { tokens: known.tokens } : {}), ...(known.limits ? { limits: known.limits } : {}),
+          lastKnown: { at: known.at, ...(known.limitsAt ? { limitsAt: known.limitsAt } : {}) } } : {}) };
     }
     const epoch = this.epoch(sessionId);
     return this.counted(sessionId, async () => {
       const client = await this.connect(sessionId, epoch);
       if (!client.info) throw new Error('The Codex connection cannot report thread status');
-      return client.info();
+      const status = await client.info();
+      this.rememberStatus(sessionId, client, status);
+      return { ...status, ...autocompact };
     });
   }
   terminal(sessionId: string): CodexTerminal {
@@ -324,6 +413,7 @@ export class EngineerRouter {
         ...(source === 'owner' ? { codexPollAnswers: Object.keys(remainingPolls).length ? remainingPolls : undefined } : {}),
         ...(native && source === 'owner' ? { codexReview: { ...native, ownerKey: key, ownerText: text, answer, history: previousHistory } } : {}),
       });
+      this.rememberStatus(sessionId, client);
       if (native) review?.({ ...native, history: previousHistory });
       return answer;
     } catch (error) { if(this.connections.get(sessionId)?.client===client){this.connections.delete(sessionId);client.close();} throw error; }

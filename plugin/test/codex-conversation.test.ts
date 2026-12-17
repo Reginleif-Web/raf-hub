@@ -4,8 +4,8 @@ import { PassThrough, Writable } from 'node:stream';
 import { CodexConversation } from '../src/hub/codex-conversation';
 
 class Server extends EventEmitter {
-  stdout = new PassThrough(); stderr = new PassThrough(); messages: any[] = [];
-  stdin = new Writable({ write: (chunk, _enc, done) => { const m = JSON.parse(String(chunk)); this.messages.push(m); if (m.method === 'initialize') this.reply(m.id, {}); if (m.method === 'thread/start' || m.method === 'thread/resume') this.reply(m.id, { thread: { id: 'thread-1' } }); if (m.method === 'turn/start') { const id = `turn-${this.messages.filter(x => x.method === 'turn/start').length}`; this.reply(m.id, { turn: { id } }); this.note('turn/started', { threadId: 'thread-1', turn: { id } }); } done(); } });
+  stdout = new PassThrough(); stderr = new PassThrough(); messages: any[] = []; startResult: any = { thread: { id: 'thread-1' } };
+  stdin = new Writable({ write: (chunk, _enc, done) => { const m = JSON.parse(String(chunk)); this.messages.push(m); if (m.method === 'initialize') this.reply(m.id, {}); if (m.method === 'thread/start' || m.method === 'thread/resume') this.reply(m.id, this.startResult); if (m.method === 'turn/start') { const id = `turn-${this.messages.filter(x => x.method === 'turn/start').length}`; this.reply(m.id, { turn: { id } }); this.note('turn/started', { threadId: 'thread-1', turn: { id } }); } done(); } });
   kill() { this.emit('exit', 0); return true; }
   reply(id: number | string, result: any) { this.stdout.write(JSON.stringify({ id, result }) + '\n'); }
   note(method: string, params: any) { this.stdout.write(JSON.stringify({ method, params }) + '\n'); }
@@ -52,6 +52,61 @@ test('compaction failure is rejected even when the native turn says completed', 
     expect(await outcome).toBe('Compaction quota exhausted');
   } finally { client.close(); }
 });
+const usage = (used: number, window = 100000) => ({ threadId: 'thread-1', turnId: 'x', tokenUsage: { last: { totalTokens: used }, total: { totalTokens: used }, modelContextWindow: window } });
+async function compactWith(server: any, client: CodexConversation, updates: number[]) {
+  const outcome = client.compact();
+  await settle();
+  const request = server.messages.find((entry: any) => entry.method === 'thread/compact/start');
+  server.reply(request.id, {});
+  server.note('turn/started', { threadId: 'thread-1', turn: { id: 'compact-1' } });
+  for (const used of updates) server.note('thread/tokenUsage/updated', usage(used));
+  server.note('item/completed', { threadId: 'thread-1', turnId: 'compact-1', item: { type: 'contextCompaction', id: 'checkpoint' } });
+  server.note('turn/completed', { threadId: 'thread-1', turn: { id: 'compact-1', status: 'completed' } });
+  return outcome;
+}
+
+test('compaction reports the context size before it and the size the app-server reports after it', async () => {
+  const { client, server } = setup();
+  await client.start({ cwd: process.cwd() });
+  try {
+    server.note('thread/tokenUsage/updated', usage(90000));
+    await settle();
+    // The first update of a compaction is its own request; the last one is the recomputed context.
+    expect(await compactWith(server, client, [95000, 21000])).toEqual({ before: 90000, after: 21000 });
+    expect(client.tokens()).toEqual({ used: 21000, window: 100000 });
+  } finally { client.close(); }
+});
+
+test('a compaction that reports no new size leaves the size after it unknown, never the old one', async () => {
+  const { client, server } = setup();
+  await client.start({ cwd: process.cwd() });
+  try {
+    server.note('thread/tokenUsage/updated', usage(90000));
+    await settle();
+    expect(await compactWith(server, client, [])).toEqual({ before: 90000 });
+  } finally { client.close(); }
+});
+
+test('the thread file, the model provider and the thread name of a started thread are exposed', async () => {
+  const { client, server } = setup();
+  server.startResult = { thread: { id: 'thread-1', path: 'C:\\codex\\rollout-1.jsonl', name: 'Named' }, modelProvider: 'openai' };
+  await client.start({ cwd: process.cwd() });
+  try { expect({ path: client.rolloutPath, provider: client.modelProvider, name: client.threadName }).toEqual({ path: 'C:\\codex\\rollout-1.jsonl', provider: 'openai', name: 'Named' }); }
+  finally { client.close(); }
+});
+
+test('status names why the account limits could not be read instead of dropping them silently', async () => {
+  const { client, server } = setup();
+  await client.start({ cwd: process.cwd() });
+  try {
+    const status = client.info();
+    await settle();
+    const request = server.messages.find((entry: any) => entry.method === 'account/rateLimits/read');
+    server.stdout.write(JSON.stringify({ id: request.id, error: { message: 'not signed in with ChatGPT' } }) + '\n');
+    expect(await status).toMatchObject({ threadId: 'thread-1', limitsError: 'Codex RPC error: not signed in with ChatGPT' });
+  } finally { client.close(); }
+});
+
 describe('CodexConversation', () => {
   test('persists before work, preserves configuration and serializes turns', async () => {
     let persisted = false; const {client,server} = setup({ onThreadId: async () => { persisted = true; } });

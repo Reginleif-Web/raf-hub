@@ -132,7 +132,9 @@ test('a failed autocompact setting write discards the connection using the unper
 test('after cleanup /info does not reconnect the thread before the next request', async () => {
   const f = setup();
   const normal = f.options.createConversation;
-  f.options.createConversation = (o: unknown) => ({...normal(o), compact: async () => {}});
+  const rollout = join(f.dir, 'rollout.jsonl');
+  writeFileSync(rollout, '{}\n');
+  f.options.createConversation = (o: unknown) => ({...normal(o), rolloutPath: rollout, compact: async () => ({ before: 9, after: 3 })});
   const r = new EngineerRouter(f.options);
   try {
     await r.compact('s', {cleanup:true});
