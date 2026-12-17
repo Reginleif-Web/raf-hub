@@ -2501,7 +2501,7 @@ ${msg.text}`);
           // Telegram message ids are stable across batching and restart. A batch key would change
           // when only part of an acknowledged batch is restored and could execute an action twice.
           for (const message of messages) {
-            this.codexReviews.get(sessionId)?.abort();
+            this.cancelCodexReview(sessionId);
             const key = String(message.message_id);
             // From here the message is Codex's, however the turn ends: a failed turn keeps its checkpoint, and Claude
             // never gets the message as a command (see withoutHandedOver).
@@ -3463,6 +3463,14 @@ ${msg.text}`);
       this.enqueue(id, `codex-${id}-${review.ownerKey}`, review.answer, true, true);
       await this.reflectCodex(id, review);
     }));
+  }
+
+  // The owner's new request makes the check of the earlier turn stale: it stops now, and the stored review goes
+  // with it. Left in the store until the new turn could start (a connection may take a while to open), a hub
+  // killed in between would run the paid check of the old turn again at its restart.
+  private cancelCodexReview(sessionId: string): void {
+    this.codexReviews.get(sessionId)?.abort();
+    if (this.store.get(sessionId)?.codexReview) this.store.patch(sessionId, { codexReview: undefined });
   }
 
   private async reflectCodex(sessionId: string, review: CodexPendingReview): Promise<void> {
