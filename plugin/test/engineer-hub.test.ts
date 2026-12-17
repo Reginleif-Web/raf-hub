@@ -618,3 +618,27 @@ test('Codex /terminal of a session with no connection says Codex is not running 
   expect(t.last().text).toContain('Codex is not running');
   expect(t.last().buttons).toEqual([]);
 });
+
+test('Codex /run with an account number starts nothing, names the account and touches no other session', async () => {
+  const f = fixture();
+  f.hub['opts'].accountsAvailable = () => true;
+  await f.command('/raf engineer codex');
+  const before = f.actions.length;
+  await f.command('/run 2');
+  expect(f.actions.length).toBe(before);
+  expect(f.sessionCalls).toEqual([]);
+  expect(f.hub['launches'].size).toBe(0);
+  expect(f.texts.join('\n')).toContain(en.engineerCodexAccount({ account: '2' }));
+  expect(f.texts.join('\n')).toContain('account 2');
+  await f.command('/run');
+  expect(f.actions.slice(before)).toEqual(['prepare']);
+});
+
+test('Codex /run with an account number on a machine without cswap says there are no accounts', async () => {
+  const f = fixture();
+  f.hub['opts'].accountsAvailable = () => false;
+  await f.command('/raf engineer codex');
+  await f.command('/run 2');
+  expect(f.texts).toContain(en.noAccounts);
+  expect(f.sessionCalls).toEqual([]);
+});

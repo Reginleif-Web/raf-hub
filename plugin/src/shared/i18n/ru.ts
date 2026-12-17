@@ -13,7 +13,7 @@ export const ru: Messages = {
   engineerUseTopic: "Выбери инженера в существующей теме проекта.",
   engineerUnavailable: "Подключение главного инженера не настроено.",
   engineerReady: "Codex подключён к этой теме.",
-  engineerCodexAccount: "Codex использует учётную запись, подключённую на этой машине. Введи /run без номера аккаунта.",
+  engineerCodexAccount: ({ account }) => `Codex не запущен: аккаунт ${account} — это аккаунт cswap для Claude, а у Codex нет аккаунтов по номеру. Он работает только на единственной учётной записи Codex этой машины, поэтому другой аккаунт не использован и другие сессии не тронуты. Отправь /run без номера, чтобы запустить Codex на этой записи.`,
   engineerCodexModes: "Режимы Codex — default и plan. Оба используют профиль доступа машины без запросов на запуск инструментов.",
   engineerPreviousTerminal: "Эта кнопка относится к терминалу Claude. Выполни /terminal для Codex.",
   engineerCodexStatus: ({ thread, model, cwd, active }) => `Codex · ${active ? 'работает' : 'ожидает'}\nДиалог: ${thread}\nМодель: ${model}\nРабочая папка: ${cwd}`,

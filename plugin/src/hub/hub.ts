@@ -2686,7 +2686,9 @@ ${msg.text}`);
         } catch (error) { return failed(error); }
       }
       case "run":
-        if (cmd.args) return warn(m.engineerCodexAccount);
+        // A cswap number names a Claude account; Codex has one login per host and no way to choose another by number.
+        // Nothing starts and no other session is touched: the owner is told, never silently put on another account.
+        if (cmd.args) return warn(this.hasAccounts() ? m.engineerCodexAccount({ account: literal(cmd.args) }) : m.noAccounts);
         return engineer.prepare(sessionId).then(() => say(this.m().engineerReady), failed);
       case "mode":
         return this.setCodexMode(sessionId, cmd.args.toLowerCase(), engineer);

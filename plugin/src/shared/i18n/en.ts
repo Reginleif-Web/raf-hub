@@ -13,7 +13,7 @@ export const en = {
   engineerUseTopic: "Select the engineer in an existing project topic.",
   engineerUnavailable: "The chief-engineer connection is not configured.",
   engineerReady: "Codex is connected to this topic.",
-  engineerCodexAccount: "Codex /run uses the account signed in on this host. Run it without an account argument.",
+  engineerCodexAccount: ({ account }: { account: string }) => `Codex was not started: account ${account} is a cswap account of Claude, and Codex has no accounts by number. It runs only on the one Codex login of this host, so no other account was used and no other session was changed. Send /run without a number to start Codex on that login.`,
   engineerCodexModes: "Codex modes are default and plan. Both use the host's access profile with tool prompts disabled.",
   engineerPreviousTerminal: "This button belongs to the Claude terminal. Use /terminal for Codex.",
   engineerCodexStatus: ({ thread, model, cwd, active }: { thread: string; model: string; cwd: string; active: boolean }) => `Codex · ${active ? 'working' : 'idle'}\nThread: ${thread}\nModel: ${model}\nWorking directory: ${cwd}`,
