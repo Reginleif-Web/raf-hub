@@ -5,11 +5,13 @@
 //            AskUserQuestion through the hub's own question handler).
 // A scenario is written once against `Tools` (what an engineer can do inside its turn) and run for both. Neither
 // engineer starts a process or calls a model.
-import { appendFileSync, copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, copyFileSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type { HubToPlugin } from '../src/shared/protocol.ts';
 import type { Hub } from '../src/hub/hub.ts';
+import { PluginCore } from '../src/plugin/plugin.ts';
 import { engineerFixture, OWNER, SESSION, TOPIC, type AskQuestion } from './engineer-fixture.ts';
+import { tempDir } from './helpers.ts';
 
 export type Provider = 'claude' | 'codex';
 export const PROVIDERS = ['claude', 'codex'] as const;
@@ -35,6 +37,11 @@ export type Attached = { topic: number | undefined; name: string; kind: string; 
 
 export function matrixFixture(start: Provider) {
   const f = engineerFixture({ provider: start });
+  // The project of the session is a folder of its own: the hub's state files (the fixture's folder) are not in it.
+  const project = tempDir('project-');
+  f.store().patch(SESSION, { cwd: project });
+  /** A readable folder that is neither the project nor the hub's state. */
+  const elsewhere = tempDir('elsewhere-');
   const taken: Taken[] = [];
   /** Turns that really started, in order (a message handed to a window that never read it is taken but starts no turn). */
   const runs: Taken[] = [];
@@ -69,6 +76,8 @@ export function matrixFixture(start: Provider) {
     windows: 0,
     /** The window reports `seen` for the messages it reads; off, it dies before it reads them. */
     reads: true,
+    /** Off, the window writes what it read to its transcript but dies before it reports `seen`. */
+    reports: true,
     turn: undefined as AbortController | undefined,
     // The window is a process of its own: it lives on when the hub restarts and reconnects to the new hub.
     connect(hub: Hub = f.hub) {
@@ -106,12 +115,20 @@ export function matrixFixture(start: Provider) {
     if (f.store().get(SESSION)?.transcript !== transcript) f.store().patch(SESSION, { transcript });
     appendFileSync(transcript, `${JSON.stringify({ type, message: { role: type, content: type === 'user' ? text : [{ type: 'text', text }] } })}\n`);
   };
+  // The record Claude Code writes of a channel message: the plugin takes the ids in it as the agent having the message.
+  const recordChannel = (ids: number[]) => {
+    if (f.store().get(SESSION)?.transcript !== transcript) f.store().patch(SESSION, { transcript });
+    const tag = `<channel source="plugin:telegram-hub:telegram-hub" chat_id="-1001" message_id="${ids[0]}" message_ids="${ids.join(',')}">message</channel>`;
+    const origin = { kind: 'channel', server: 'plugin:telegram-hub:telegram-hub' };
+    appendFileSync(transcript, `${JSON.stringify({ type: 'user', isMeta: true, origin, message: { role: 'user', content: tag } })}\n`);
+  };
   async function run(_ws: any, text: string, images: readonly string[], ids: number[]): Promise<void> {
     runs.push({ provider: 'claude', text, images });
     record('user', text);
+    recordChannel(ids);
     const turn = new AbortController();
     claude.turn = turn;
-    toHub({ type: 'seen', messageIds: ids });
+    if (claude.reports) toHub({ type: 'seen', messageIds: ids });
     toHub({ type: 'busy', busy: true });
     turn.signal.addEventListener('abort', () => stopped.push('claude'), { once: true });
     let answer: string | undefined;
@@ -120,6 +137,9 @@ export function matrixFixture(start: Provider) {
         provider: 'claude', text, images, signal: turn.signal,
         ask: async questions => await f.hub['askQuestion'](SESSION, questions as never, turn.signal, `toolu_${++sequence}`) as Decision,
         sendFile: async (path, caption) => {
+          // The plugin's own check of what it may send, as the agent's tg_send_file call runs it.
+          try { (PluginCore.prototype as any).sendable.call({ cwd: project, opts: { stateDir: f.dir } }, path); }
+          catch { return { refused: true }; }
           const id = `files-${++sequence}`;
           // The plugin copies the file into the hub's files directory before it asks the hub to send it.
           const dir = join(f.dir, 'files', id);
@@ -160,7 +180,15 @@ export function matrixFixture(start: Provider) {
     await f.settle();
     return owner;
   };
-  const file = (name: string, contents = 'image fixture') => { const path = join(f.dir, name); writeFileSync(path, contents); return path; };
+  const write = (path: string, contents: string) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, contents); return path; };
+  /** A file of the project. */
+  const file = (name: string, contents = 'image fixture') => write(join(project, name), contents);
+  /** A file the session's process can read, outside the project and outside the hub's state. */
+  const outside = (name: string, contents = 'outside fixture') => write(join(elsewhere, name), contents);
+  /** A file of the hub's own state (its sessions, its token). */
+  const state = (name: string, contents = '{}') => write(join(f.dir, name), contents);
+  /** A directory link inside the project to a folder outside it; the link has no dangerous name of its own. */
+  const link = (name: string, target: string) => { const path = join(project, name); symlinkSync(target, path, 'junction'); return path; };
   /** Everything the owner can read in the topic, the edits of a message included, in the order it was shown. */
   const visible = () => [...f.texts(), ...f.edits.map(edit => edit.text)];
   const selected = () => f.hub['engineers']!.provider();
@@ -178,9 +206,9 @@ export function matrixFixture(start: Provider) {
     return hub;
   };
   return {
-    f, claude, taken, runs, stopped, attached, hubMessages, say, sayPhoto, file, visible, selected, restart, OWNER, TOPIC,
-    /** The connection between the hub and the engineer is lost: the Claude window drops, the Codex connection is released. */
-    loseConnection: () => { claude.drop(); f.hub['engineers']!.disconnect(); },
+    f, claude, taken, runs, stopped, attached, hubMessages, say, sayPhoto, file, outside, state, link, project, elsewhere, visible, selected, restart, OWNER, TOPIC,
+    /** The connection between the hub and the engineer is lost: the Claude window dies (its turn with it), the Codex connection is released. */
+    loseConnection: () => { claude.die(); f.hub['engineers']!.disconnect(); },
     /** The Claude window connects again; Codex reconnects with its next turn. */
     reconnect: async () => { if (!claude.ws) claude.connect(); await f.clock.advance(60_000); await f.settle(); },
     behave: (next: Behavior) => { behavior = next; },

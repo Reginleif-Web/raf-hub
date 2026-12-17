@@ -18,6 +18,8 @@ export const OTHER_SESSION = '44444444-4444-4444-8444-444444444444';
 export const TOPIC = 12;
 export const OTHER_TOPIC = 13;
 export const OWNER = 1234;
+/** The hub's quiet window of a message batch (the hub's own default, written out so the tests do not depend on it). */
+export const QUIET_MS = 1000;
 
 export type AskOption = { label: string; description: string };
 export type AskQuestion = { header: string; question: string; multiSelect?: boolean; options: AskOption[] };
@@ -152,7 +154,7 @@ export function engineerFixture(options: EngineerFixtureOptions = {}) {
   api.removeKeyboard = async (_chat, id) => { removedKeyboards.push(id); return true; };
   const hubOptions = {
     port: 0, sessionsFile, outboxFile: join(dir, 'outbox.json'), filesDir: join(dir, 'files'), inboxDir: join(dir, 'inbox'),
-    api, config: () => ({ groupId: '-1001', allowFrom: [String(OWNER)], turnEndChime: '' }), idleMs: 0, timers: clock, readyDelayMs: 0, platform: platformFor('linux'),
+    api, config: () => ({ groupId: '-1001', allowFrom: [String(OWNER)], turnEndChime: '' }), idleMs: 0, timers: clock, readyDelayMs: 0, batchQuietMs: QUIET_MS, batchMaxMs: 10 * QUIET_MS, platform: platformFor('linux'),
     log: memLogger(), onExit() {}, rigDir: dir, hubCommit: () => 'invented-commit', repository: dir,
     findRig: () => '/bin/raf',
     runRig: async (invocation: RigInvocation, signal?: AbortSignal) => {
@@ -197,9 +199,17 @@ export function engineerFixture(options: EngineerFixtureOptions = {}) {
   const message = (text: string, topic = TOPIC, from = OWNER) => ({ message_id: nextId++, date: 1, chat: { id: -1001, type: 'supergroup' as const }, from: { id: from, is_bot: false, first_name: 'owner' }, message_thread_id: topic, is_topic_message: true as const, text });
   /** Lets everything that can run without a wall-clock wait run. */
   const settle = async (rounds = 12) => { for (let i = 0; i < rounds; i++) await turn(); };
-  const say = async (text: string, topic = TOPIC) => {
+  /** The owner sends a message; nothing waits for the quiet window of the hub's message batch. */
+  const post = async (text: string, topic = TOPIC) => {
     const owner = message(text, topic);
     await hub['processUpdate'](api, { update_id: owner.message_id, message: owner });
+    await settle();
+    return owner;
+  };
+  /** The owner sends a message and no other one follows: the quiet window of the batch passes. */
+  const say = async (text: string, topic = TOPIC) => {
+    const owner = await post(text, topic);
+    await clock.advance(QUIET_MS);
     await settle();
     return owner;
   };
@@ -220,7 +230,7 @@ export function engineerFixture(options: EngineerFixtureOptions = {}) {
     rmSync(dir, { recursive: true, force: true });
   };
   return {
-    dir, clock, api, host, events, crash, sent, edits, callbackAnswers, removedKeyboards, rigCalls, reflections, message, say, press, buttonOf, pollMessages, settle, cleanup, setProvider,
+    dir, clock, api, host, events, crash, sent, edits, callbackAnswers, removedKeyboards, rigCalls, reflections, message, post, say, press, buttonOf, pollMessages, settle, cleanup, setProvider,
     get hub() { return hub; },
     startHub,
     script: (script: Script) => { host.script = script; },

@@ -473,10 +473,13 @@ test('photo in a Telegram topic becomes a Codex image input', async () => {
   expect(f.actions).toContain('codex:51:Inspect the photo');
 });
 
-test('Codex attaches photos to its own Telegram topic and cannot send files outside the session', async () => {
+test('Codex attaches photos to its own Telegram topic, but never the hub\'s state or a secret file', async () => {
   const f = fixture();
   await f.command('/raf engineer codex');
-  const photo = join(f.dir, 'preview.png');
+  // The project is a folder of its own; the fixture's folder is the hub's state.
+  const project = tempDir();
+  f.hub['store'].patch(SESSION, { cwd: project });
+  const photo = join(project, 'preview.png');
   writeFileSync(photo, 'image fixture');
   const delivered: Array<{topic:number | undefined,name:string,kind:string,caption:string}> = [];
   f.api.sendFiles = async (_chat, topic, files, caption) => {
@@ -491,10 +494,14 @@ test('Codex attaches photos to its own Telegram topic and cannot send files outs
   expect((await call(photo,'other-token')).status).toBe(401);
   expect((await (await call(photo)).json()).result.isError).toBe(true);
   f.hub['codexImages'].set(SESSION,new Set());
-  expect((await (await call(join(f.dir,'..','outside.txt'))).json()).result.isError).toBe(true);
+  expect((await (await call(join(project,'missing.txt'))).json()).result.isError).toBe(true);
+  expect((await (await call(join(project,'.env'))).json()).result.isError).toBe(true);
+  expect((await (await call(join(f.dir,'outbox.json'))).json()).result.isError).toBe(true);
   expect((await (await call(photo)).json()).result.isError).toBeUndefined();
   await turn();
   expect(delivered).toEqual([{topic:12,name:'preview.png',kind:'photo',caption:'Preview'}]);
+  writeFileSync(join(project, '.env'), 'TOKEN=1');
+  writeFileSync(join(f.dir, 'outbox.json'), '[]');
 });
 test('Codex MCP opens a Telegram poll and receives multiple checked answers', async () => {
   const f = fixture();

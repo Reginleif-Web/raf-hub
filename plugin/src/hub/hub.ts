@@ -23,12 +23,13 @@ import type { Timers } from "../shared/timers.ts";
 
 import { randomUUID } from "crypto";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync } from "fs";
-import { basename, dirname, join, relative, resolve, sep } from "path";
+import { basename, dirname, join, resolve } from "path";
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { chunk, hasVisibleText } from "../shared/chunk.ts";
 import { notifies } from "../shared/notification.ts";
+import { attachmentRefusal, attachmentRefusalText } from "../shared/attachments.ts";
 import { isInside } from "../shared/config.ts";
 import { field } from "../shared/guards.ts";
 import { catalogOf, DEFAULT_LANGUAGE } from "../shared/i18n/index.ts";
@@ -3567,15 +3568,13 @@ ${msg.text}`);
     const caption = toTelegram(args.caption ?? "");
     if (caption.text.length > MAX_CAPTION) throw new Error(`Telegram captions are limited to ${MAX_CAPTION} characters.`);
     const cwd = realpathSync(session.cwd);
-    const state = realpathSync(dirname(this.opts.outboxFile));
     const files = args.paths.map(path => {
-      const actual = realpathSync(resolve(cwd, path));
-      const fromInbox = this.codexImages.get(sessionId)?.has(resolve(cwd, path)) === true && isInside(realpathSync(this.opts.inboxDir), actual);
-      const projectPath = relative(cwd, actual).split(sep).map(part => part.toLowerCase());
-      if (!fromInbox && (!isInside(cwd, actual) || isInside(state, actual) && state !== cwd
-        || projectPath.some(part => [".git", ".codex", ".claude", ".aws", ".ssh"].includes(part) || part === ".env" || part.startsWith(".env.")))) {
-        throw new Error(`Cannot attach ${path}: the file is outside the permitted project and inbox files.`);
-      }
+      const named = resolve(cwd, path);
+      let actual: string;
+      try { actual = realpathSync(named); } catch { throw new Error(`Cannot attach ${path}: no such file.`); }
+      // The same rule as the Claude plugin's: anything readable except the hub's state and secret-like files.
+      const refusal = attachmentRefusal(named, { cwd, stateDir: dirname(this.opts.outboxFile) });
+      if (refusal) throw new Error(`Cannot attach ${path}: ${attachmentRefusalText(refusal)}.`);
       const stat = statSync(actual);
       if (!stat.isFile() || !stat.size || stat.size > MAX_UPLOAD) throw new Error(`Cannot attach ${path}: invalid file or Telegram upload size.`);
       return { path: actual, name: basename(path), size: stat.size };

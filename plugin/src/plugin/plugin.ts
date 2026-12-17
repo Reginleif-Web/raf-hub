@@ -9,12 +9,13 @@ import type { Platform } from "../shared/platform.ts";
 import type { Timers } from "../shared/timers.ts";
 
 import { randomUUID } from "crypto";
-import { copyFileSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
+import { copyFileSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
 import { basename, dirname, join, resolve } from "path";
 import { playChime } from "../shared/chime.ts";
 import { PLATFORM } from "../shared/platform.ts";
 import { realTimers } from "../shared/timers.ts";
-import { isInside, loadConfig } from "../shared/config.ts";
+import { attachmentRefusal, attachmentRefusalText } from "../shared/attachments.ts";
+import { loadConfig } from "../shared/config.ts";
 import { catalogOf, DEFAULT_LANGUAGE } from "../shared/i18n/index.ts";
 import { toTelegram } from "../shared/markdown.ts";
 import { BYTES_PER_MB, MAX_CAPTION, MAX_UPLOAD } from "../shared/media.ts";
@@ -310,13 +311,8 @@ export class PluginCore {
     if (!st.isFile()) throw new Error(`${p}: not a file`);
     if (st.size === 0) throw new Error(`${p}: the file is empty, Telegram does not take empty files`);
     if (st.size > MAX_UPLOAD) throw new Error(`${p}: ${(st.size / BYTES_PER_MB).toFixed(1)} MB, over the ${MAX_UPLOAD / BYTES_PER_MB} MB a bot may upload`);
-    let real = path;
-    let state = this.opts.stateDir;
-    try {
-      real = realpathSync(path);
-      state = realpathSync(state);
-    } catch {}
-    if (isInside(state, real) && !isInside(join(state, "inbox"), real)) throw new Error(`${p}: refusing to send telegram-hub state files`);
+    const refusal = attachmentRefusal(path, { cwd: this.cwd, stateDir: this.opts.stateDir });
+    if (refusal) throw new Error(`${p}: ${attachmentRefusalText(refusal)}`);
     return { path, name: basename(path), size: st.size };
   }
 
