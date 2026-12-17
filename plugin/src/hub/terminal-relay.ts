@@ -30,6 +30,9 @@ export type TerminalRelayOptions = {
   watch?(session: string): boolean;
   warn(text: string): void;
   timers?: Timers;
+  // The words of the card for a relay that is not a Claude terminal supervisor.
+  title?: string;
+  hint?: string;
 };
 
 export class TerminalRelay {
@@ -68,9 +71,9 @@ export class TerminalRelay {
     this.frames.set(key, { session: snapshot.session, generation: snapshot.generation, revision: snapshot.revision });
     this.latest.set(snapshot.session, key);
     while (this.frames.size > MAX_FRAMES) this.frames.delete(this.frames.keys().next().value!);
-    const heading = `Terminal · ${snapshot.status}${snapshot.recoveries ? " · recovered completed question" : ""}\n\n`;
+    const heading = `${this.options.title ?? "Terminal"} · ${snapshot.status}${snapshot.recoveries ? " · recovered completed question" : ""}\n\n`;
     const screen = snapshot.screen.slice(-SCREEN_CHARS) || "(waiting for terminal output)";
-    const hint = "\n\nText button → /terminal text <answer> → Enter. /terminal refreshes the screen. Login: open the displayed link on your phone.";
+    const hint = this.options.hint ?? "\n\nText button → /terminal text <answer> → Enter. /terminal refreshes the screen. Login: open the displayed link on your phone.";
     const buttons: Button[][] = [];
     for (let index = 0; index < KEY_ROWS.length; index += 5) buttons.push(KEY_ROWS.slice(index, index + 5).map(([action, text]) => ({ text, data: `t:${key}:${action}` })));
     this.options.show(snapshot.session, heading + screen + hint, [{ type: "pre", offset: heading.length, length: screen.length }], snapshot.status === "exited" ? [] : buttons, snapshot.generation);
@@ -109,6 +112,12 @@ export class TerminalRelay {
       if (result.status === 404 && error === "not-found") return "none";
       throw new Error(`Terminal command failed (${result.status}${typeof error === "string" ? `: ${error}` : ""})`);
     } finally { timers.clearTimer(timer); }
+  }
+
+  // Whether this relay showed the screen a button belongs to: another relay's button is not its to answer.
+  owns(data: string): boolean {
+    const match = /^t:([a-f0-9]{12}):(\w+)$/.exec(data);
+    return Boolean(match && this.frames.has(match[1]));
   }
 
   async press(data: string): Promise<string> {

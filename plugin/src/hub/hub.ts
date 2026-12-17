@@ -65,6 +65,7 @@ import { confirmationPromptId, MachineOutbox } from "./machine-outbox.ts";
 import { RigEvents, RIG_POLL_MS } from "./rig-events.ts";
 import { hubCommit, RigLifecycle, startedCommit } from "./rig-lifecycle.ts";
 import { TerminalRelay } from "./terminal-relay.ts";
+import { CODEX_TERMINAL_HINT, CODEX_TERMINAL_TITLE, CodexTerminalSurface, type CodexTerminalState } from "./codex-terminal.ts";
 import { TerminalInbox, transcriptMessageIds } from "./terminal-inbox.ts";
 import { CodexSessionStopped, EngineerRouter } from "./engineer-router.ts";
 import { runCodexReflection } from "./codex-reflection.ts";
@@ -206,7 +207,7 @@ type EndingResult = "ended" | "failed" | "not-running";
 type AnswerGroup = { api: TelegramApi; poll: Poll; index: number; messages: Message[]; parts: string[]; deadline: number; timer: ReturnType<typeof setTimeout> };
 type Batch = { api: TelegramApi; messages: Message[]; quietTimer: ReturnType<typeof setTimeout>; maxTimer: ReturnType<typeof setTimeout> };
 export type HubOptions = {
-  engineerRouter?: Pick<EngineerRouter, "provider" | "prepare" | "run" | "handoff" | "busy" | "close" | "disconnect" | "stop" | "compact" | "mode" | "info" | "terminal" | "rename">
+  engineerRouter?: Pick<EngineerRouter, "provider" | "prepare" | "run" | "handoff" | "busy" | "close" | "disconnect" | "stop" | "interrupt" | "compact" | "mode" | "info" | "terminal" | "rename">
     & Partial<Pick<EngineerRouter, "runSystemReport">>;
   port: number;
   sessionsFile: string;
@@ -422,6 +423,8 @@ export class Hub {
 
   private timers: Timers;
   private terminals?: TerminalRelay;
+  // The /terminal of a topic whose engineer is Codex: the same relay and buttons, over the hub's own view of the conversation.
+  private codexTerminals?: TerminalRelay;
   private terminalInbox?: TerminalInbox;
   private engineers?: HubOptions["engineerRouter"] & { reflect?: EngineerRouter["reflect"] };
   private engineerSwitch = false;
@@ -468,6 +471,16 @@ export class Hub {
     }) : undefined);
     if (opts.rigDir) this.terminals = new TerminalRelay({ directory: join(opts.rigDir, "terminals"),
       known: sid => Boolean(this.store.get(sid)), watch: sid => this.engineers?.provider() !== "codex" && this.store.get(sid)?.enabled === true, connected: sid => this.isConnected(sid),
+      show: (sid, text, entities, buttons, generation) => this.upsertCard(sid, `terminal-${sid}-${generation}`, text, entities, true, buttons, true, undefined, "action"),
+      warn: text => this.log.warn(text), timers: this.timers });
+    this.codexTerminals = new TerminalRelay({ directory: "", title: CODEX_TERMINAL_TITLE, hint: CODEX_TERMINAL_HINT,
+      known: sid => Boolean(this.store.get(sid)), connected: sid => this.codexRunning.has(sid),
+      request: new CodexTerminalSurface({
+        state: sid => this.codexTerminalState(sid),
+        answer: async (sid, key, index, answer) => this.answerPoll(this.shownPoll(sid, key, index), answer),
+        cancel: async (sid, key, index) => this.finishPoll(this.shownPoll(sid, key, index), { decision: "deny", reason: CANCEL_REASON }, this.m().pollCancelled),
+        interrupt: async sid => { await this.engineers?.interrupt(sid); },
+      }).request,
       show: (sid, text, entities, buttons, generation) => this.upsertCard(sid, `terminal-${sid}-${generation}`, text, entities, true, buttons, true, undefined, "action"),
       warn: text => this.log.warn(text), timers: this.timers });
     this.outbox = new Outbox(opts.outboxFile, opts.log);
@@ -1374,6 +1387,24 @@ ${msg.text}`);
     return [...this.polls.values()].filter(p => p.sessionId === sessionId);
   }
 
+  // The poll the owner sees now, if it is still the one a terminal key was made for.
+  private shownPoll(sessionId: string, key: string, index: number): Poll {
+    const p = this.polls.get(key);
+    if (!p || p.sessionId !== sessionId || p.done || !p.started || p.index !== index || this.pollsOf(sessionId)[0] !== p) throw new Error("Question changed; use /terminal");
+    return p;
+  }
+
+  // What the Codex /terminal screen shows: the conversation's command output and the question Codex waits on.
+  private codexTerminalState(sessionId: string): CodexTerminalState {
+    const status = this.engineers?.terminal(sessionId) ?? { active: false };
+    const p = this.pollsOf(sessionId)[0];
+    const q = p?.started && !p.done ? p.questions[p.index] : undefined;
+    const active = status.active || this.codexRunning.has(sessionId);
+    return { active, connected: active || status.output !== undefined, output: status.output ?? "",
+      ...(p && q ? { question: { key: p.key, index: p.index, total: p.questions.length, header: q.header, question: q.question,
+        options: q.options.map(o => ({ label: o.label, ...(o.description ? { description: o.description } : {}) })) } } : {}) };
+  }
+
   // Starts the first poll of the session when it has not started yet: the window is asked for the text
   // the agent wrote before the call, then the question is queued.
   private startNext(sessionId: string): void {
@@ -2151,7 +2182,9 @@ ${msg.text}`);
     }
     if (press?.data.startsWith("x:")) return this.onExecPress(api, press);
     if (press?.data.startsWith("t:")) {
-      const outcome = this.engineers?.provider() === "codex" ? this.m().engineerPreviousTerminal
+      // A button answers only the relay that showed it: a Claude screen's button never reaches the Codex conversation.
+      const outcome = this.engineers?.provider() === "codex"
+        ? this.codexTerminals?.owns(press.data) ? await this.codexTerminals.press(press.data) : this.m().engineerPreviousTerminal
         : this.terminals ? await this.terminals.press(press.data) : "Terminal relay is not installed";
       await api.answerCallbackQuery(press.id, outcome).catch(error => this.log.warn(`terminal button: ${String(error)}`));
       return;
@@ -2684,15 +2717,10 @@ ${msg.text}`);
           say(notice.join("\n"));
         }, failed));
         return;
-      case "terminal": {
-        if (cmd.args.startsWith("text ")) {
-          if (!await this.toPoll(api, sessionId, { ...message, text: cmd.args.slice(5) })) return;
-          return warn(m.engineerCodexTerminalInput);
-        }
-        if (cmd.args && cmd.args !== "refresh" && cmd.args !== "screen") return warn(m.engineerCodexTerminalInput);
-        const status = engineer.terminal(sessionId);
-        return say([m.engineerCodexTerminal({ active: status.active || this.codexRunning.has(sessionId) }), status.output && literal(status.output)].filter(Boolean).join("\n\n"));
-      }
+      case "terminal":
+        try { await this.codexTerminals!.command(sessionId, cmd.args); }
+        catch (error) { warn(literal(error instanceof Error ? error.message : String(error))); }
+        return;
       case "compact":
       case "cleanup": {
         const autocompact = cmd.name === "compact" ? autocompactArg(cmd.args) : undefined;

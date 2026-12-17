@@ -9,7 +9,7 @@ import { memLogger, offlineApi, tempDir } from './helpers.ts';
 import { manualClock } from './manual-clock.ts';
 import { platformFor } from '../src/shared/platform.ts';
 import { buttonPress } from './fake-telegram.ts';
-import { questionButtons } from '../src/hub/questions.ts';
+import { CANCEL_REASON, questionButtons } from '../src/hub/questions.ts';
 import { turn } from './manual-clock.ts';
 
 const SESSION = '11111111-1111-4111-8111-111111111111';
@@ -31,6 +31,7 @@ function fixture() {
   let provider = 'claude';
   let failPrepare = false;
   let busy = false;
+  let terminal: { active: boolean; output?: string } = { active: true, output: 'Native command output' };
   const actions: string[] = []; let receivedImages: readonly string[] | undefined;
   // The `raf session <sub> <id> …` calls the hub made, as the words after `session`.
   const sessionCalls: string[][] = [];
@@ -49,7 +50,8 @@ function fixture() {
       return requested ?? 'plan';
     },
     info: async () => ({threadId: 'native-thread', cwd: dir, model: 'codex-fixture', active: false, tokens: {used: 2000, window: 8000}}),
-    terminal: () => ({active: true, output: 'Native command output'}),
+    terminal: () => terminal,
+    interrupt: async () => { actions.push('interrupt'); },
     rename: async (_id: string, title: string) => { actions.push(`rename:${title}`); },
     close: () => { actions.push('close'); },
     disconnect: () => { actions.push('disconnect'); },
@@ -85,7 +87,7 @@ function fixture() {
     while (hub['machineTasks'].size) await Promise.all([...hub['machineTasks']]);
     while (hub['spawned'].size) await Promise.all([...hub['spawned']]);
   };
-  return { hub, actions, sessionCalls, command, api, texts, message, router, clock, dir, receivedImages: () => receivedImages, setBusy: (value: boolean) => { busy = value; }, fail: () => { failPrepare = true; }, provider: () => provider };
+  return { hub, actions, sessionCalls, command, api, texts, message, router, clock, dir, receivedImages: () => receivedImages, setBusy: (value: boolean) => { busy = value; }, setTerminal: (value: typeof terminal) => { terminal = value; }, fail: () => { failPrepare = true; }, provider: () => provider };
 }
 
 test('owner switches after target is ready; foreign commands never select an engineer', async () => {
@@ -481,4 +483,138 @@ test('a topic that never had Codex is resumed as before', async () => {
   const f = fixture();
   await f.command('Continue the project');
   expect(f.sessionCalls).toEqual([['run', SESSION]]);
+});
+
+// The Codex /terminal: the Claude relay and its buttons over the conversation the hub already owns. The screen is
+// built from the hub's own view (command output, the open question), and a key acts only on that question.
+async function codexTerminal() {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  const screens: { text: string; buttons: { text: string; data: string }[][] }[] = [];
+  const relay = f.hub['codexTerminals']!;
+  const show = relay['options'].show;
+  relay['options'].show = (sid, text, entities, buttons, generation) => { screens.push({ text, buttons }); show(sid, text, entities, buttons, generation); };
+  const outcomes: (string | undefined)[] = [];
+  f.api.answerCallbackQuery = async (_id, text) => { outcomes.push(text); return true; };
+  const settle = async () => { await turn(); while (f.hub['spawned'].size) await Promise.all([...f.hub['spawned']]); };
+  const press = async (label: string, from = screens.length - 1) => {
+    const button = screens[from].buttons.flat().find(b => b.text === label);
+    if (!button) throw new Error(`no ${label} button on the screen`);
+    await f.hub['processUpdate'](f.api, buttonPress({ chatId: '-1001', fromId: '1234', messageId: 1, data: button.data }));
+    await settle();
+  };
+  const ask = (questions = ['Choose a plan']) => {
+    const controller = new AbortController();
+    const decision = f.hub['askQuestion'](SESSION, questions.map(question => ({ header: 'Plan', question, multiSelect: false,
+      options: [{ label: 'First', description: 'First plan' }, { label: 'Second', description: 'Second plan' }] })), controller.signal);
+    return { decision, controller };
+  };
+  return { f, screens, outcomes, press, settle, ask, last: () => screens[screens.length - 1] };
+}
+
+test('Codex /terminal shows the open question with the Claude terminal buttons', async () => {
+  const t = await codexTerminal();
+  const { decision, controller } = t.ask();
+  try {
+    await t.settle();
+    await t.f.command('/terminal');
+    await t.settle();
+    const text = t.last().text;
+    expect(text).toContain('Native command output');
+    expect(text).toContain('Codex waits for your answer');
+    expect(text).toContain('› 1. First');
+    expect(text).toContain('  2. Second');
+    expect(t.last().buttons.flat().map(b => b.text)).toEqual(['↑', '↓', '←', '→', 'Enter', 'Esc', 'Tab', '⌫', 'Ctrl+C', '↻', 'Text']);
+    expect(t.f.texts.join('\n')).toContain('Codex waits for your answer');
+  } finally { controller.abort(); await decision; }
+});
+
+test('Codex /terminal: Down then Enter answers the highlighted option and the screen moves on', async () => {
+  const t = await codexTerminal();
+  const { decision, controller } = t.ask();
+  try {
+    await t.settle();
+    await t.f.command('/terminal');
+    await t.press('↓');
+    expect(t.last().text).toContain('› 2. Second');
+    await t.press('Enter');
+    expect(await decision).toEqual({ decision: 'allow', answers: { 'Choose a plan': 'Second' } });
+    expect(t.last().text).toContain('Codex waits for no answer');
+    expect(t.f.hub['polls'].size).toBe(0);
+  } finally { controller.abort(); await decision; }
+});
+
+test('Codex /terminal: Esc cancels the question like the poll button and Ctrl+C interrupts the turn', async () => {
+  const t = await codexTerminal();
+  const { decision, controller } = t.ask();
+  try {
+    await t.settle();
+    await t.f.command('/terminal');
+    await t.press('Esc');
+    expect(await decision).toEqual({ decision: 'deny', reason: CANCEL_REASON });
+    await t.press('Ctrl+C');
+    expect(t.f.actions.filter(action => action === 'interrupt')).toEqual(['interrupt']);
+  } finally { controller.abort(); await decision; }
+});
+
+test('Codex /terminal: Text then /terminal text answers the open question with the typed words', async () => {
+  const t = await codexTerminal();
+  const { decision, controller } = t.ask();
+  try {
+    await t.settle();
+    await t.f.command('/terminal');
+    await t.press('Text');
+    await t.f.command('/terminal text My own plan');
+    expect(await decision).toEqual({ decision: 'allow', answers: { 'Choose a plan': 'My own plan' } });
+    await t.f.command('/terminal text Again');
+    expect(t.f.texts.join('\n')).toContain('Press Text on the displayed screen first');
+  } finally { controller.abort(); await decision; }
+});
+
+test('Codex /terminal: a key of a screen whose question is gone acts on nothing', async () => {
+  const t = await codexTerminal();
+  const first = t.ask(['First question']);
+  try {
+    await t.settle();
+    await t.f.command('/terminal');
+    const old = t.screens.length - 1;
+    const [poll] = [...t.f.hub['polls'].values()];
+    await t.f.hub['processUpdate'](t.f.api, buttonPress({ chatId: '-1001', fromId: '1234', messageId: poll.messageIds[0] ?? 1, data: questionButtons(en, poll)[1][0].data }));
+    expect(await first.decision).toEqual({ decision: 'allow', answers: { 'First question': 'Second' } });
+    const second = t.ask(['Second question']);
+    try {
+      await t.settle();
+      await t.press('Enter', old);
+      expect(t.outcomes.at(-1)).toBe('Screen changed; use /terminal');
+      expect(t.f.hub['polls'].size).toBe(1);
+      expect(t.f.hub['store'].get(SESSION)?.codexPollAnswers ?? {}).toEqual({});
+    } finally { second.controller.abort(); await second.decision; }
+  } finally { first.controller.abort(); await first.decision; }
+});
+
+test('Codex /terminal: with no question the keys send nothing and a Claude screen button never reaches Codex', async () => {
+  const t = await codexTerminal();
+  await t.f.command('/terminal');
+  await t.press('Enter');
+  expect(t.outcomes.at(-1)).toBe('Codex is not waiting for an answer; write to the topic to send it a message');
+  await t.press('Ctrl+C');
+  expect(t.f.actions.filter(action => action === 'interrupt')).toEqual(['interrupt']);
+  t.f.setTerminal({ active: false, output: '' });
+  await t.f.command('/terminal');
+  await t.press('Ctrl+C');
+  expect(t.outcomes.at(-1)).toBe('Codex is idle; nothing to interrupt');
+  expect(t.f.actions.filter(action => action === 'interrupt')).toEqual(['interrupt']);
+  await t.f.hub['processUpdate'](t.f.api, buttonPress({ chatId: '-1001', fromId: '1234', messageId: 1, data: 't:abcdefabcdef:enter' }));
+  expect(t.outcomes.at(-1)).toBe(en.engineerPreviousTerminal);
+  await t.f.hub['processUpdate'](t.f.api, buttonPress({ chatId: '-1001', fromId: '999', messageId: 1, data: t.last().buttons.flat()[4].data }));
+  expect(t.outcomes.length).toBe(5);
+  expect(t.f.actions.filter(action => action === 'interrupt')).toEqual(['interrupt']);
+});
+
+test('Codex /terminal of a session with no connection says Codex is not running and offers no keys', async () => {
+  const t = await codexTerminal();
+  t.f.setTerminal({ active: false });
+  await t.f.command('/terminal');
+  expect(t.last().text).toContain('Codex is not running');
+  expect(t.last().buttons).toEqual([]);
 });
