@@ -67,11 +67,11 @@ import { hubCommit, RigLifecycle, startedCommit } from "./rig-lifecycle.ts";
 import { TerminalRelay } from "./terminal-relay.ts";
 import { CODEX_TERMINAL_HINT, CODEX_TERMINAL_TITLE, CodexTerminalSurface, type CodexTerminalState } from "./codex-terminal.ts";
 import { TerminalInbox, transcriptMessageIds } from "./terminal-inbox.ts";
-import { CodexCleanupFailed, CodexCleanupRefused, CodexSessionStopped, EngineerRouter } from "./engineer-router.ts";
+import { CodexCleanupFailed, CodexCleanupRefused, CodexSessionStopped, EngineerRouter, type EngineerConversation } from "./engineer-router.ts";
 import { runCodexReflection } from "./codex-reflection.ts";
 import type { CodexPendingReview } from "./sessions.ts";
 import { codexDelegationProfile } from "./codex-delegation.ts";
-import { CodexConversation, type CodexOwnerRequest, type CodexSendFiles } from "./codex-conversation.ts";
+import { CodexConversation, type CodexConversationOptions, type CodexOwnerRequest, type CodexSendFiles } from "./codex-conversation.ts";
 
 // The queue id prefix of the start notice, "starting the session".
 const LAUNCH_NOTICE = "launch-";
@@ -209,6 +209,9 @@ type Batch = { api: TelegramApi; messages: Message[]; quietTimer: ReturnType<typ
 export type HubOptions = {
   engineerRouter?: Pick<EngineerRouter, "provider" | "prepare" | "run" | "handoff" | "busy" | "close" | "disconnect" | "stop" | "interrupt" | "compact" | "mode" | "info" | "terminal" | "rename">
     & Partial<Pick<EngineerRouter, "runSystemReport">>;
+  // Replaces the Codex app-server conversation the hub's own router opens (tests drive the real router and the
+  // hub's own question handler with a scripted conversation). It gets the options the hub built for it.
+  codexConversation?: (options: CodexConversationOptions, sessionId: string) => EngineerConversation;
   port: number;
   sessionsFile: string;
   outboxFile: string;
@@ -446,7 +449,7 @@ export class Hub {
       createConversation: (options, sessionId) => {
         const token = randomUUID();
         this.codexFileClients.set(token, sessionId);
-        return new CodexConversation({
+        const built: CodexConversationOptions = {
           ...options, timers: this.timers,
           developerInstructions: () => codexDelegationProfile(opts.rigDir!, this.timers),
           telegramMcp: {
@@ -456,15 +459,22 @@ export class Hub {
             tool_timeout_sec: 24 * 60 * 60,
           },
           onClose: () => { this.codexFileClients.delete(token); },
-        });
+        };
+        return opts.codexConversation ? opts.codexConversation(built, sessionId) : new CodexConversation(built);
       },
 
       onQuestion: async (id, request) => {
         const questions = z.array(z.object({ id: z.string(), header: z.string(), question: z.string(), options: z.array(z.object({ label: z.string(), description: z.string() })) })).parse(request.params.questions);
         const ownerTurn = this.codexQuestionTurns.get(id);
         if (!ownerTurn) return {};
+        // The answers are keyed by the question's wording, as for the MCP tool, so two equal wordings cannot be told apart.
+        const refuse = (text: string) => Object.fromEntries(questions.map(q => [q.id, { answers: [text] }]));
+        if (new Set(questions.map(q => q.question)).size !== questions.length) return refuse("Each question must have different wording. Ask them again with distinct wording.");
         const signal = AbortSignal.any([ownerTurn.cancellation.signal, request.signal]);
         const answer = await this.askQuestion(id, questions.map(q => ({ ...q, multiSelect: false })), signal, undefined, undefined, ownerTurn.key);
+        // The app-server takes only answers back, so a refusal (the owner's cancel, a poll that could not be shown)
+        // reaches the model as the answer to every question: an empty answer would read as "nothing was asked".
+        if (answer.decision === "deny") return refuse(answer.reason);
         if (answer.decision !== "allow") return {};
         return Object.fromEntries(questions.map(q => [q.id, { answers: [answer.answers[q.question] ?? ""] }]));
       },
