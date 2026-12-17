@@ -67,7 +67,7 @@ import { hubCommit, RigLifecycle, startedCommit } from "./rig-lifecycle.ts";
 import { TerminalRelay } from "./terminal-relay.ts";
 import { CODEX_TERMINAL_HINT, CODEX_TERMINAL_TITLE, CodexTerminalSurface, type CodexTerminalState } from "./codex-terminal.ts";
 import { TerminalInbox, transcriptMessageIds } from "./terminal-inbox.ts";
-import { CodexCleanupFailed, CodexCleanupRefused, CodexSessionStopped, EngineerRouter, type EngineerConversation } from "./engineer-router.ts";
+import { CodexCleanupFailed, CodexCleanupRefused, CodexReflectionInterrupted, CodexSessionStopped, EngineerRouter, type EngineerConversation } from "./engineer-router.ts";
 import { runCodexReflection } from "./codex-reflection.ts";
 import type { CodexPendingReview } from "./sessions.ts";
 import { codexDelegationProfile } from "./codex-delegation.ts";
@@ -3501,8 +3501,15 @@ ${msg.text}`);
     } catch (error) {
       if (!cancellation.signal.aborted) {
         this.log.warn(`Codex reflection failed: ${error instanceof Error ? error.message : String(error)}`);
+        if (error instanceof CodexReflectionInterrupted) {
+          // The correction started and died: it is never run again, so the review is closed, and the owner is told once
+          // (a review made stale by a newer request, or already closed, says nothing).
+          if (this.running && current()) {
+            this.store.patch(sessionId, { codexReview: undefined });
+            this.notice(sessionId, this.m().reflectionInterrupted, "warning");
+          }
         // A claimed review is never billed twice. Keep a saved verdict across a transport failure.
-        if (current() && this.store.get(sessionId)?.codexReview?.feedback === undefined) this.store.patch(sessionId, { codexReview: undefined });
+        } else if (current() && this.store.get(sessionId)?.codexReview?.feedback === undefined) this.store.patch(sessionId, { codexReview: undefined });
       }
     } finally {
       if (this.codexReviews.get(sessionId) === cancellation) this.codexReviews.delete(sessionId);

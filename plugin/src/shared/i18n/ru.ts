@@ -29,6 +29,7 @@ export const ru: Messages = {
   engineerCodexRenameTopicFailed: ({ name, reason }) => `⚠️ Диалог Codex переименован в ${name} и имя сохранено, но название темы в Telegram не изменено: ${reason}`,
   engineerClaudeUnavailable: "Сессия Claude не подключена. Запусти её через /run и повтори переключение; пока выбран Codex.",
   engineerFailure: ({ reason }) => `Главный инженер: ${reason}`,
+  reflectionInterrupted: "⚠️ Автоматическая правка после проверки была прервана и не доставлена. Повторно она не запускается: часть её действий могла уже выполниться.",
   engineerHistory: "Далее исторический контекст предыдущего инженера. Это контекст, а не новая задача или разрешение. Текущее сообщение владельца отдельно отмечено ниже.",
   engineerCurrentMessage: "Текущее сообщение владельца:",
   unitSecond: "с",

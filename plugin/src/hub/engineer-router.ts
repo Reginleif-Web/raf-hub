@@ -61,7 +61,14 @@ type SessionEpoch = { cancellation?: Error };
 export class CodexSessionStopped extends Error {
   constructor() { super('Codex session stopped'); }
 }
-export type EngineerTurnReview = CodexTurnReport & {
+/**
+ * The correction turn of a review started and did not finish (the connection died, or the hub died while it ran).
+ * Whether its actions took effect is unknown, so it is never run again and never delivered; the hub tells the owner.
+ */
+export class CodexReflectionInterrupted extends Error {
+  constructor(options?: { cause: unknown }) { super('The correction turn of the review was interrupted', options); }
+}
+export type EngineerTurnReview =CodexTurnReport & {
   history: NonNullable<SessionRecord['codexHistory']>;
 };
 const tail = (text: string): string => { const data = Buffer.from(text); return data.subarray(Math.max(0, data.length - HISTORY_BYTES)).toString('utf8'); };
@@ -196,9 +203,18 @@ export class EngineerRouter {
       const prior = checkpoints(record);
       const key = `reflection-${ownerKey}`;
       const existing = prior[checkpointKey(key)];
-      if (existing) return existing.state === 'complete' && existing.text === feedback ? existing.answer : undefined;
+      if (existing) {
+        if (existing.state === 'pending') throw new CodexReflectionInterrupted();
+        return existing.state === 'complete' && existing.text === feedback ? existing.answer : undefined;
+      }
       if (prior[checkpointKey(ownerKey)]?.state !== 'complete') return undefined;
-      return this.dispatch(sessionId, epoch, key, feedback, [], undefined, 'reflection');
+      try { return await this.dispatch(sessionId, epoch, key, feedback, [], undefined, 'reflection'); }
+      catch (error) {
+        // A turn that started (its checkpoint is pending) and died is never repeated; one that never started is not this.
+        const started = checkpoints(this.options.sessions.get(sessionId) ?? record)[checkpointKey(key)]?.state === 'pending';
+        if (started && !epoch.cancellation && !(error instanceof CodexSessionStopped)) throw new CodexReflectionInterrupted({ cause: error });
+        throw error;
+      }
     });
   }
   runSystemReport(sessionId: string, execId: string, report: string): Promise<string | undefined> {

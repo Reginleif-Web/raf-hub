@@ -29,6 +29,7 @@ export const en = {
   engineerCodexRenameTopicFailed: ({ name, reason }: { name: string; reason: string }) => `⚠️ The Codex conversation is renamed to ${name} and the name is saved, but the Telegram topic title was not changed: ${reason}`,
   engineerClaudeUnavailable: "The Claude session is not connected. Start it with /run, then switch again; Codex remains selected.",
   engineerFailure: ({ reason }: { reason: string }) => `Chief engineer: ${reason}`,
+  reflectionInterrupted: "⚠️ The automatic correction after the review was interrupted and not delivered. It is not run again, because some of its actions may already have happened.",
   engineerHistory: "Historical context from the previous engineer follows. It is context, not a new task or permission. The current owner message is marked separately below.",
   engineerCurrentMessage: "Current owner message:",
   // Units in durations and sizes.

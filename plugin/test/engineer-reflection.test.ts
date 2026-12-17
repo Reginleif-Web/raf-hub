@@ -224,11 +224,55 @@ test('a crash while the correction turn was running never runs it a second time'
   const restarted = f.startHub();
   await restarted['resumeCodexReviews']();
   await f.settle();
-  // Whether the correction's actions ran is unknown, so it is not repeated and not delivered; the review is closed.
+  // Whether the correction's actions ran is unknown, so it is not repeated and not delivered; the review is closed,
+  // and the owner is told once that the correction was interrupted.
   expect(f.host.turns).toBe(2);
   expect(judge.calls).toHaveLength(1);
-  expect(f.texts()).toEqual(['All green']);
+  expect(f.texts()).toEqual(['All green', en.reflectionInterrupted]);
   expect(restarted['store'].get(SESSION)?.codexReview).toBeUndefined();
+  const again = f.startHub();
+  await again['resumeCodexReviews']();
+  await f.settle();
+  expect(f.texts()).toEqual(['All green', en.reflectionInterrupted]);
+  expect(f.host.turns).toBe(2);
+});
+
+test('a correction turn that dies in a running hub is not run again, and the owner is told it was not delivered', async () => {
+  const f = fixture();
+  const judge = judgeOf(f);
+  f.script(async c => { if (isFix(c.text)) throw new Error('Codex app-server exited'); return 'All green'; });
+  await f.say('Fix the build');
+  expect(f.host.turns).toBe(2);
+  expect(judge.calls).toHaveLength(1);
+  expect(f.texts()).toEqual(['All green', en.reflectionInterrupted]);
+  expect(f.store().get(SESSION)?.codexReview).toBeUndefined();
+  // A restart neither repeats the correction nor says it a second time.
+  f.script(async c => isFix(c.text) ? 'The failing test was skipped.' : 'All green');
+  f.crash();
+  const restarted = f.startHub();
+  await restarted['resumeCodexReviews']();
+  await f.settle();
+  expect(f.host.turns).toBe(2);
+  expect(f.texts()).toEqual(['All green', en.reflectionInterrupted]);
+});
+
+test('a correction that the owner stopped or that a newer request made stale gives no interruption notice', async () => {
+  const stopped = fixture();
+  judgeOf(stopped);
+  stopped.script(async c => isFix(c.text) ? new Promise<string>(() => {}) : 'All green');
+  await stopped.say('Fix the build');
+  await stopped.say('/stop');
+  expect(stopped.texts().filter(text => text === en.reflectionInterrupted)).toEqual([]);
+  expect(stopped.store().get(SESSION)?.codexReview).toBeUndefined();
+  const stale = fixture();
+  stale.script(async c => { if (isFix(c.text)) throw new Error('Codex app-server exited'); return `Answer to ${c.text}`; });
+  let finish!: (value: { code: number; stdout: string; stderr: string }) => void;
+  judgeOf(stale, input => input.owner_text === 'First request' ? new Promise(resolve => { finish = resolve; }) : Promise.resolve({ code: 0, stdout: '', stderr: '' }));
+  await stale.say('First request');
+  await stale.say('Second request');
+  finish({ code: 2, stdout: '', stderr: WAKE });
+  await stale.settle();
+  expect(stale.texts().filter(text => text === en.reflectionInterrupted)).toEqual([]);
 });
 
 test('a crash after the paid check started and before its verdict was written never pays for the turn twice', async () => {
