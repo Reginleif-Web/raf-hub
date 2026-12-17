@@ -17,11 +17,12 @@ import { z } from "zod";
 // run); end.reason: why, a code (process-gone) or rig's own text (shown as it is). end.kind failed is the hub's:
 // rig answered an error to the start, end.detail is its message; a failed run never started and has no run id.
 // reported: the agent has the result; reportTail: the last lines the agent report will carry, kept
-// until the agent has it.
+// until the agent has it. originProvider: the engineer selected when the command arrived (Claude for old records).
 export type ExecRun = {
   id: string;
   runId?: string;
   sessionId?: string;
+  originProvider?: "claude" | "codex";
   destination?: MachineDestination;
   chatId?: string;
   messageId: number;
@@ -56,6 +57,7 @@ const fileSchema: z.ZodType<ExecRun[]> = z.array(
     id: z.string(),
     runId: z.string().optional(),
     sessionId: z.string().optional(),
+    originProvider: z.enum(["claude", "codex"]).optional(),
     destination: z.object({ chatId: z.string(), topicId: z.number().optional() }).optional(),
     chatId: z.string().optional(),
     messageId: z.number(),

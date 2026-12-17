@@ -83,6 +83,7 @@ export type ExecDeps = {
   // The largest file Telegram takes; TELEGRAM_FILE_LIMIT when not given.
   fileLimit?: number;
   report(sessionId: string, content: string, meta: ChannelMeta, onSent: () => void): void;
+  reportCodex?(sessionId: string, execId: string, content: string): Promise<boolean>;
   // Runs background work so that the hub counts it as busy until it is done.
   spawn(work: Promise<unknown>): void;
   timers: Timers;
@@ -131,6 +132,7 @@ export class Execs {
   private deferUntil = 0;
   // Runs whose start is in flight.
   private launching = new Set<string>();
+  private reportingCodex = new Set<string>();
   private sweepTimer: ReturnType<typeof setTimeout> | undefined;
   // Runs the user asked to stop: the timer of the hub's one second stop request (cleared when the run ends).
   private stopTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -175,6 +177,7 @@ export class Execs {
       this.report(rec);
     }
     this.deferred.clear();
+    this.retryCodexReports();
   }
 
   // Only the timers: the runs go on in rig and a next manager picks them up.
@@ -198,7 +201,7 @@ export class Execs {
     return this.launching.size;
   }
 
-  command(sessionId: string, shell: ExecShellName, text: string, cwd: string, msg: { chatId: string; messageId: number; date: number }): void {
+  command(sessionId: string, shell: ExecShellName, text: string, cwd: string, msg: { chatId: string; messageId: number; date: number }, originProvider?: ExecRun["originProvider"]): void {
     // Telegram may hand a restarted hub the same message again. Message ids
     // count per chat.
     const same = this.recs.find(r => r.messageId === msg.messageId && (r.chatId ?? msg.chatId) === msg.chatId);
@@ -210,6 +213,7 @@ export class Execs {
     const rec: ExecRun = {
       id: randomBytes(ID_BYTES).toString("hex"),
       sessionId,
+      originProvider,
       chatId: msg.chatId,
       messageId: msg.messageId,
       shell,
@@ -311,7 +315,14 @@ export class Execs {
   // Results the agent has not got go again once its session is back.
   connected(sessionId: string): void {
     for (const rec of this.recs) {
-      if (rec.sessionId === sessionId && rec.state === "ended" && !rec.reported) this.report(rec);
+      if (rec.sessionId === sessionId && rec.originProvider !== "codex" && rec.state === "ended" && !rec.reported) this.report(rec);
+    }
+  }
+
+  retryCodexReports(): void {
+    if (this.stopped) return;
+    for (const rec of this.recs) {
+      if (rec.originProvider === "codex" && rec.state === "ended" && !rec.reported) this.report(rec);
     }
   }
 
@@ -394,12 +405,12 @@ export class Execs {
     this.live.set(rec.id, newLive(Math.max(0, rec.offset - TAIL_BYTES)));
   }
 
-  // Drops the oldest ended runs past MAX_EXECS.
+  // Drops the oldest ended runs past MAX_EXECS. Codex reports still owed have to survive until delivery.
   private prune(): void {
     let extra = this.recs.length - MAX_EXECS;
     if (extra <= 0) return;
     this.recs = this.recs.filter(r => {
-      if (extra <= 0 || r.state !== "ended") return true;
+      if (extra <= 0 || r.state !== "ended" || (r.originProvider === "codex" && !r.reported)) return true;
       extra--;
       return false;
     });
@@ -512,6 +523,7 @@ export class Execs {
     // In the start's grace a session without a window may be reconnecting:
     // reporting now would launch a second copy of it or say "not delivered".
     if (rec.shell === "rig") return;
+    if (rec.originProvider === "codex") return this.report(rec);
     const inGrace = this.deps.timers.now() < this.deferUntil && (rec.sessionId === undefined || !this.deps.hasWindow(rec.sessionId));
     if (inGrace) this.deferred.add(rec.id);
     else this.report(rec);
@@ -613,13 +625,38 @@ export class Execs {
 
   private report(rec: ExecRun): void {
     if (rec.sessionId === undefined || rec.shell === "rig") return;
+    const content = execReportText(rec, rec.reportTail ?? "", this.deps.shellNames);
+    if (rec.originProvider === "codex") {
+      if (this.reportingCodex.has(rec.id)) return;
+      this.reportingCodex.add(rec.id);
+      this.deps.spawn(this.deliverCodexReport(rec, rec.sessionId, content));
+      return;
+    }
     const meta: ChannelMeta = { source: "exec", exec_id: rec.id, ts: new Date(rec.end?.at ?? this.deps.timers.now()).toISOString() };
     if (rec.end?.kind === "exit" && rec.end.code !== undefined) meta.exit_code = String(rec.end.code);
-    this.deps.report(rec.sessionId, execReportText(rec, rec.reportTail ?? "", this.deps.shellNames), meta, () => {
+    this.deps.report(rec.sessionId, content, meta, () => {
       rec.reported = true;
       delete rec.reportTail;
       this.save();
     });
+  }
+
+  private async deliverCodexReport(rec: ExecRun, sessionId: string, content: string): Promise<void> {
+    try {
+      const sent = await this.deps.reportCodex?.(sessionId, rec.id, content);
+      if (!sent || this.stopped || !this.recs.includes(rec)) return;
+      const tail = rec.reportTail;
+      rec.reported = true;
+      delete rec.reportTail;
+      if (!this.save()) {
+        rec.reported = false;
+        rec.reportTail = tail;
+      }
+    } catch (error) {
+      this.deps.log.warn(`exec ${rec.id}: Codex report remains owed: ${error}`);
+    } finally {
+      this.reportingCodex.delete(rec.id);
+    }
   }
 
   // Cards of the other runs are paced by the poll: see refreshRigCard.
