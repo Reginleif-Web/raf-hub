@@ -1,6 +1,7 @@
 import type { Messages } from "../shared/i18n/index.ts";
 import type { MessageKind } from "../shared/notification.ts";
 import type { RigError } from "./rig.ts";
+import type { CodexCleanupFailed, CodexCleanupRefused, EngineerCompactResult } from "./engineer-router.ts";
 import type { RigAutocompact, RigCleanup, RigCompact, RigRename, RigStop } from "./rig-session.ts";
 
 import { literal } from "../shared/markdown.ts";
@@ -36,6 +37,40 @@ export function autocompactOutcome(value: RigAutocompact, m: Messages): SessionO
 export function cleanupOutcome(value: RigCleanup, m: Messages): SessionOutcome {
   const sizes = { before: tokens(value.compacted.tokensBefore), after: tokens(value.compacted.tokensAfter) };
   return { text: value.skillsRemoved > 0 ? m.cleanupDoneSkills({ ...sizes, skills: value.skillsRemoved }) : m.cleanupDone(sizes), kind: "info" };
+}
+
+// What a Codex /compact, /compact N and /cleanup ended with. The router gives sizes the app-server reported, never the
+// success of the call: a compaction with no size after it is shown as unverified, not as done.
+export type CodexControlValue =
+  | { kind: "done"; result: EngineerCompactResult }
+  | { kind: "refused"; error: CodexCleanupRefused }
+  | { kind: "failed"; error: CodexCleanupFailed };
+export type CodexControlRequest = { cleanup: boolean; prompt: boolean; window?: string };
+
+export function codexControlOutcome(value: CodexControlValue, request: CodexControlRequest, m: Messages): SessionOutcome {
+  const size = (n: number | undefined) => (n === undefined ? m.infoNoData : tokens(n));
+  if (value.kind === "refused") {
+    return { text: m.engineerCodexCleanupRefused({ before: size(value.error.before), after: size(value.error.after), backup: literal(value.error.backup) }), kind: "warning" };
+  }
+  if (value.kind === "failed") return { text: m.engineerCodexCleanupFailed({ reason: literal(value.error.message), backup: literal(value.error.backup) }), kind: "warning" };
+  const { result } = value;
+  if (request.window !== undefined) {
+    const set = result.window;
+    if (set?.requested != null && set.effective !== undefined && set.effective < set.requested) {
+      return { text: m.engineerCodexAutocompactCapped({ window: String(set.requested), effective: String(set.effective) }), kind: "warning" };
+    }
+    return { text: m.autocompactDone({ window: String(set?.requested ?? "auto") }), kind: "info" };
+  }
+  if (request.cleanup && result.released && result.backup && result.before !== undefined && result.after !== undefined) {
+    return { text: m.engineerCodexCleanupDone({ before: tokens(result.before), after: tokens(result.after), backup: literal(result.backup) }), kind: "info" };
+  }
+  let head: SessionOutcome;
+  if (result.before === undefined || result.after === undefined) head = { text: m.engineerCodexCompactUnverified, kind: "warning" };
+  else if (result.after >= result.before) head = { text: m.engineerCodexCompactNoChange({ before: tokens(result.before), after: tokens(result.after) }), kind: "warning" };
+  else head = { text: m.compactDoneTokens({ before: tokens(result.before), after: tokens(result.after) }), kind: "info" };
+  if (!request.prompt) return head;
+  const note = result.remote === true ? m.engineerCodexCompactIgnored : result.remote === false ? m.engineerCodexCompactApplied : m.engineerCodexCompactPrompt;
+  return { text: `${head.text}\n${note}`, kind: result.remote === true ? "warning" : head.kind };
 }
 
 // A stop reports its compaction even when another stop ended the session while it was compacting.

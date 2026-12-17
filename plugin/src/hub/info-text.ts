@@ -1,5 +1,6 @@
 import type { Messages } from "../shared/i18n/index.ts";
 import type { InfoData } from "../shared/info-data.ts";
+import type { CodexStatus } from "./codex-conversation.ts";
 
 import { literal } from "../shared/markdown.ts";
 import { isBlockError } from "../shared/info-data.ts";
@@ -78,6 +79,30 @@ export function infoText(d: InfoData, now: number, m: Messages): string {
     if (c.autocompact === true && c.threshold !== undefined) lines.push(`${approx}${Math.round(c.tokens / THOUSAND)}/${Math.round(c.threshold / THOUSAND)}k`);
     else lines.push(`${approx}${tokens(c.tokens)}`);
   }
+  return lines.join("\n");
+}
+
+// The /info answer of a topic whose chief engineer is Codex: the same blocks as for Claude (limits named by their
+// length, context against the autocompact threshold), read from the thread itself. A released thread shows its last
+// known figures with their age, never a fresh-looking guess; limits the app-server could not give say why.
+export function codexInfoText(s: CodexStatus, now: number, m: Messages): string {
+  const stale = (at: string | undefined) => {
+    const age = at === undefined ? NaN : now - Date.parse(at);
+    return age >= STALE_LIMITS_MS ? duration(age, m) : undefined;
+  };
+  const lines = [m.engineerCodexStatus({ thread: literal(s.threadId), model: literal(s.model ?? m.modeUnknown), cwd: literal(s.cwd), active: s.active })];
+  if (s.limits?.length) {
+    lines.push("", m.infoCodexLimits({ age: stale(s.lastKnown?.limitsAt) }));
+    const order = (kind: string) => (LIMIT_ORDER.includes(kind) ? LIMIT_ORDER.indexOf(kind) : LIMIT_ORDER.length);
+    for (const l of s.limits.map(limit => ({ ...limit, kind: codexKind(limit.windowMinutes) })).sort((a, b) => order(a.kind) - order(b.kind))) {
+      const left = l.resetsAt === null ? NaN : Date.parse(l.resetsAt) - now;
+      lines.push(m.infoLimitLine({ name: limitName(l.kind, m), percent: left <= 0 ? 0 : Math.round(l.usedPercent), resetIn: left > 0 ? duration(left, m) : undefined }));
+    }
+  } else if (s.limitsError) lines.push("", m.infoCodexUnavailable({ reason: literal(s.limitsError) }));
+  lines.push("", m.infoContext({ age: stale(s.lastKnown?.at) }));
+  if (!s.tokens) lines.push(m.infoNoData);
+  else if (s.autocompact !== undefined) lines.push(`${Math.round(s.tokens.used / THOUSAND)}/${Math.round(s.autocompact / THOUSAND)}k`);
+  else lines.push(s.tokens.window === null ? tokens(s.tokens.used) : `${tokens(s.tokens.used)}/${tokens(s.tokens.window)}`);
   return lines.join("\n");
 }
 

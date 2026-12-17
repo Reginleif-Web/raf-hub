@@ -43,8 +43,8 @@ import { messageKind } from "./message-kind.ts";
 import { Outbox } from "./outbox.ts";
 import { PERMISSION_MODES, RIG_SESSION_LIMIT_MS } from "./rig-session.ts";
 import { sessionCwd, sessionTranscript, transcriptMode } from "./transcript.ts";
-import { infoText } from "./info-text.ts";
-import { autocompactOutcome, cleanupOutcome, compactOutcome, failureOutcome, renameOutcome, stopOutcome } from "./session-outcome.ts";
+import { codexInfoText, infoText } from "./info-text.ts";
+import { autocompactOutcome, cleanupOutcome, codexControlOutcome, compactOutcome, failureOutcome, renameOutcome, stopOutcome, type CodexControlValue } from "./session-outcome.ts";
 import { autocompactArg, hubCommandOf, machineCommandOf, routeCallback, routeUpdate } from "./router.ts";
 import { accountOf, SessionStore, topicName } from "./sessions.ts";
 import { isThreadNotFound, TelegramError } from "./telegram.ts";
@@ -67,7 +67,7 @@ import { hubCommit, RigLifecycle, startedCommit } from "./rig-lifecycle.ts";
 import { TerminalRelay } from "./terminal-relay.ts";
 import { CODEX_TERMINAL_HINT, CODEX_TERMINAL_TITLE, CodexTerminalSurface, type CodexTerminalState } from "./codex-terminal.ts";
 import { TerminalInbox, transcriptMessageIds } from "./terminal-inbox.ts";
-import { CodexSessionStopped, EngineerRouter } from "./engineer-router.ts";
+import { CodexCleanupFailed, CodexCleanupRefused, CodexSessionStopped, EngineerRouter } from "./engineer-router.ts";
 import { runCodexReflection } from "./codex-reflection.ts";
 import type { CodexPendingReview } from "./sessions.ts";
 import { codexDelegationProfile } from "./codex-delegation.ts";
@@ -2728,27 +2728,23 @@ ${msg.text}`);
         if (!name) return say(m.renameHint);
         this.spawn(this.queueCodexControl(sessionId, async () => {
           await engineer.rename(sessionId, name);
+          // The name is the conversation's and the topic's: it is saved here first, so a Telegram failure never
+          // leaves the stored title behind the conversation's name.
           const record = this.store.get(sessionId);
           const groupId = this.opts.config().groupId;
-          if (record && groupId && record.title !== name) await this.renameTopic(api, groupId, sessionId, record, name);
+          try {
+            if (record && groupId) await this.renameTopic(api, groupId, sessionId, record, name);
+            else if (record) this.store.setTitle(sessionId, name);
+          } catch (error) {
+            this.store.setTitle(sessionId, name);
+            return warn(this.m().engineerCodexRenameTopicFailed({ name: literal(name), reason: literal(error instanceof Error ? error.message : String(error)) }));
+          }
           say(this.m().renameDone({ name: literal(name) }));
         }).catch(failed));
         return;
       }
       case "info":
-        this.spawn(engineer.info(sessionId).then(status => {
-          const current = this.m();
-          const notice = [current.engineerCodexStatus({ thread: literal(status.threadId), model: literal(status.model ?? current.modeUnknown), cwd: literal(status.cwd), active: status.active })];
-          if (status.tokens) notice.push(current.engineerCodexTokens(status.tokens));
-          for (const window of status.limits ?? []) {
-            const reset = window.resetsAt === null ? undefined : Date.parse(window.resetsAt);
-            const now = this.timers.now();
-            notice.push(current.infoLimitLine({ name: current.engineerCodexWindow({ minutes: window.windowMinutes }),
-              percent: reset !== undefined && reset <= now ? 0 : Math.round(window.usedPercent),
-              resetIn: reset !== undefined && reset > now ? current.engineerCodexWindow({ minutes: Math.ceil((reset - now) / (60 * MS_PER_SECOND)) }) : undefined }));
-          }
-          say(notice.join("\n"));
-        }, failed));
+        this.spawn(engineer.info(sessionId).then(status => say(codexInfoText(status, this.timers.now(), this.m())), failed));
         return;
       case "terminal":
         try { await this.codexTerminals!.command(sessionId, cmd.args); }
@@ -2762,26 +2758,31 @@ ${msg.text}`);
         const cleanup = cmd.name === "cleanup";
         const prompt = window ? undefined : cmd.args;
         const input = { ...(cleanup ? { cleanup } : {}), ...(window ? { window } : prompt ? { prompt } : {}) };
-        if (prompt) say(m.engineerCodexCompactPrompt);
         const start = window ? m.autocompactRunning : cleanup ? m.cleanupRunning : m.compactRunning;
-        return this.sessionAction(sessionId, start, async () => {
+        return this.sessionAction<CodexControlValue>(sessionId, start, async () => {
           try {
-            await this.queueCodexControl(sessionId, async () => {
+            const result = await this.queueCodexControl(sessionId, async () => {
               if (cleanup) this.codexReviews.get(sessionId)?.abort();
-              await engineer.compact(sessionId, input);
+              const done = await engineer.compact(sessionId, input);
+              // Only a cleanup that released the session ended the pending review with it.
               if (cleanup && this.store.get(sessionId)?.codexReview) this.store.patch(sessionId, { codexReview: undefined });
+              return done;
             });
-            return { ok: true, value: undefined };
+            return { ok: true, value: { kind: "done", result: result ?? {} } };
           }
-          catch (error) { return { ok: false, error: { kind: "failure", message: error instanceof Error ? error.message : String(error) } }; }
-        }, (_value, current) => ({ kind: "info", text: window ? current.autocompactDone({ window }) : cleanup ? current.engineerCodexCleanup : current.engineerCodexCompacted }));
+          catch (error) {
+            if (error instanceof CodexCleanupRefused) return { ok: true, value: { kind: "refused", error } };
+            if (error instanceof CodexCleanupFailed) return { ok: true, value: { kind: "failed", error } };
+            return { ok: false, error: { kind: "failure", message: error instanceof Error ? error.message : String(error) } };
+          }
+        }, (value, current) => codexControlOutcome(value, { cleanup, prompt: Boolean(prompt), ...(window ? { window } : {}) }, current));
       }
     }
   }
 
-  private queueCodexControl(sessionId: string, task: () => Promise<void>): Promise<void> {
+  private queueCodexControl<T>(sessionId: string, task: () => Promise<T>): Promise<T> {
     const operation = this.flushBatch(sessionId).then(task);
-    const barrier = operation.catch(() => {});
+    const barrier = operation.then(() => {}, () => {});
     this.batchSends.set(sessionId, barrier);
     this.spawn(barrier.then(() => { if (this.batchSends.get(sessionId) === barrier) this.batchSends.delete(sessionId); }));
     return operation;

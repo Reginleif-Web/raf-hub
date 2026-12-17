@@ -2,7 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Hub, type HubOptions } from '../src/hub/hub.ts';
-import { EngineerRouter } from '../src/hub/engineer-router.ts';
+import { CodexCleanupFailed, CodexCleanupRefused, EngineerRouter } from '../src/hub/engineer-router.ts';
 import { rigAction } from '../src/hub/rig.ts';
 import { en } from '../src/shared/i18n/en.ts';
 import { memLogger, offlineApi, tempDir } from './helpers.ts';
@@ -32,6 +32,8 @@ function fixture() {
   let failPrepare = false;
   let busy = false;
   let terminal: { active: boolean; output?: string } = { active: true, output: 'Native command output' };
+  let compactOutcome: Record<string, unknown> | Error | undefined = { before: 90000, after: 20000 };
+  let status: Record<string, unknown> = { threadId: 'native-thread', cwd: dir, model: 'codex-fixture', active: false, tokens: { used: 2000, window: 8000 } };
   const actions: string[] = []; let receivedImages: readonly string[] | undefined;
   // The `raf session <sub> <id> …` calls the hub made, as the words after `session`.
   const sessionCalls: string[][] = [];
@@ -44,12 +46,14 @@ function fixture() {
     stop: () => { actions.push('stop'); return actions.filter(action => action === 'stop').length === 1; },
     compact: async (_id: string, options: { cleanup?: boolean; prompt?: string; window?: string }) => {
       actions.push(`compact:${JSON.stringify(options)}`);
+      if (compactOutcome instanceof Error) throw compactOutcome;
+      return compactOutcome;
     },
     mode: async (_id: string, requested?: string) => {
       if (requested) actions.push(`mode:${requested}`);
       return requested ?? 'plan';
     },
-    info: async () => ({threadId: 'native-thread', cwd: dir, model: 'codex-fixture', active: false, tokens: {used: 2000, window: 8000}}),
+    info: async () => status,
     terminal: () => terminal,
     interrupt: async () => { actions.push('interrupt'); },
     rename: async (_id: string, title: string) => { actions.push(`rename:${title}`); },
@@ -59,6 +63,8 @@ function fixture() {
   const api = offlineApi();
   const texts: string[] = [];
   api.sendMessage = async (_chat, _topic, text) => { texts.push(text); return { message_id: texts.length }; };
+  // A command's start message is edited into its outcome: both are what the owner sees.
+  api.editMessageText = async (_chat, _id, text) => { texts.push(text); return {}; };
   const options = {
     port: 0, sessionsFile, outboxFile: join(dir, 'outbox.json'), filesDir: join(dir, 'files'), inboxDir: join(dir, 'inbox'),
     api, config: () => ({ groupId: '-1001', allowFrom: ['1234'], turnEndChime: '' }), idleMs: 0, timers: clock, readyDelayMs: 0, platform: platformFor('linux'),
@@ -87,7 +93,7 @@ function fixture() {
     while (hub['machineTasks'].size) await Promise.all([...hub['machineTasks']]);
     while (hub['spawned'].size) await Promise.all([...hub['spawned']]);
   };
-  return { hub, actions, sessionCalls, command, api, texts, message, router, clock, dir, receivedImages: () => receivedImages, setBusy: (value: boolean) => { busy = value; }, setTerminal: (value: typeof terminal) => { terminal = value; }, fail: () => { failPrepare = true; }, provider: () => provider };
+  return { hub, actions, sessionCalls, command, api, texts, message, router, clock, dir, receivedImages: () => receivedImages, setBusy: (value: boolean) => { busy = value; }, setTerminal: (value: typeof terminal) => { terminal = value; }, setCompact: (value: typeof compactOutcome) => { compactOutcome = value; }, setStatus: (value: typeof status) => { status = value; }, fail: () => { failPrepare = true; }, provider: () => provider };
 }
 
 test('owner switches after target is ready; foreign commands never select an engineer', async () => {
@@ -227,7 +233,151 @@ test('Codex /mode and /info expose the selected thread and keep manual approvals
   expect(f.actions.filter(action => action.startsWith('mode:'))).toEqual(['mode:plan']);
   expect(f.texts.join('\n')).toContain('codex-fixture');
   expect(f.texts.join('\n')).toContain('native-thread');
-  expect(f.texts.join('\n')).toContain('2000');
+  expect(f.texts.join('\n')).toContain('2k/8k');
+});
+
+const seen = (f: ReturnType<typeof fixture>) => f.texts.join('\n');
+
+test('Codex /compact shows the context change the app-server reported, never just that the call succeeded', async () => {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  await f.command('/compact');
+  expect(seen(f)).toContain('Compaction done: 90k → 20k tokens');
+  f.setCompact({ before: 90000, after: 95000 });
+  await f.command('/compact');
+  expect(seen(f)).toContain('the context did not shrink: 90k → 95k tokens');
+  f.setCompact({ before: 90000 });
+  await f.command('/compact');
+  f.setCompact(undefined);
+  await f.command('/compact');
+  expect(f.texts.filter(text => text.includes(en.engineerCodexCompactUnverified))).toHaveLength(2);
+  expect(seen(f)).not.toContain('Codex context compacted');
+});
+
+test('Codex /compact with instructions says whether the compaction used them', async () => {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  f.setCompact({ before: 90000, after: 20000, remote: true });
+  await f.command('/compact Keep the migration notes');
+  expect(seen(f)).toContain(en.engineerCodexCompactIgnored);
+  f.setCompact({ before: 90000, after: 20000, remote: false });
+  await f.command('/compact Keep the migration notes');
+  expect(seen(f)).toContain(en.engineerCodexCompactApplied);
+  f.setCompact({ before: 90000, after: 20000 });
+  await f.command('/compact Keep the migration notes');
+  expect(seen(f)).toContain('did not report which one it used');
+});
+
+test('Codex /compact N reports the threshold, and the cap Codex puts on it when it is higher than allowed', async () => {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  f.setCompact({ window: { requested: 80000, effective: 80000 } });
+  await f.command('/compact 80k');
+  expect(seen(f)).toContain('Autocompact window: 80000');
+  f.setCompact({ window: { requested: 1000000, effective: 232560 } });
+  await f.command('/compact 1m');
+  expect(seen(f)).toContain('Autocompact window set to 1000000, but Codex caps it at 90% of the context window: it compacts at 232560');
+  f.setCompact({ window: { requested: null } });
+  await f.command('/compact auto');
+  expect(seen(f)).toContain('Autocompact window: auto');
+});
+
+test('Codex /cleanup says the sizes, where the backup lives and that the session was released', async () => {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  f.setCompact({ before: 90000, after: 20000, backup: 'C:\\raf\\codex-backups\\s\\thread.jsonl', released: true });
+  await f.command('/cleanup');
+  expect(seen(f)).toContain('Cleanup done: 90k → 20k tokens');
+  expect(seen(f)).toContain('thread.jsonl');
+  expect(seen(f)).toContain('The Codex process was released; the same thread resumes with the next message');
+});
+
+test('Codex /cleanup that compacted nothing useful or failed keeps the conversation and names the backup', async () => {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  f.setCompact(new CodexCleanupRefused(90000, 95000, 'C:\\raf\\backup-a.jsonl'));
+  await f.command('/cleanup');
+  expect(seen(f)).toContain('Cleanup refused: compaction did not shrink the context (90k → 95k tokens)');
+  expect(seen(f)).toContain('The session was not released');
+  expect(seen(f)).toContain('backup-a.jsonl');
+  f.setCompact(new CodexCleanupFailed('Compaction quota exhausted', 'C:\\raf\\backup-b.jsonl'));
+  await f.command('/cleanup');
+  expect(seen(f)).toContain('Cleanup failed: Compaction quota exhausted');
+  expect(seen(f)).toContain('backup-b.jsonl');
+  f.setCompact(new Error('The Codex connection cannot compact its thread'));
+  await f.command('/cleanup');
+  expect(seen(f)).toContain('cannot compact its thread');
+});
+
+test('Codex /info names the limits like the Claude /info does and shows the context against the autocompact threshold', async () => {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  f.setStatus({ threadId: 'native-thread', cwd: f.dir, model: 'gpt-x', active: true, tokens: { used: 123000, window: 258400 }, autocompact: 200000,
+    limits: [{ windowMinutes: 10080, usedPercent: 40, resetsAt: new Date(2 * 3600_000).toISOString() }, { windowMinutes: 300, usedPercent: 12, resetsAt: null }] });
+  await f.command('/info');
+  const text = seen(f);
+  expect(text).toContain('Codex · working');
+  expect(text.indexOf('5 hours: 12%')).toBeGreaterThan(-1);
+  expect(text.indexOf('5 hours: 12%')).toBeLessThan(text.indexOf('Week: 40%'));
+  expect(text).toContain('Week: 40% (resets in 2 h)');
+  expect(text).toContain('123/200k');
+});
+
+test('Codex /info of a released thread dates its last known figures and says why limits are missing', async () => {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  f.setStatus({ threadId: 'native-thread', cwd: f.dir, model: 'gpt-x', active: false, tokens: { used: 20000, window: 258400 },
+    lastKnown: { at: new Date(-600_000).toISOString() }, limitsError: 'not signed in with ChatGPT' });
+  await f.command('/info');
+  expect(seen(f)).toContain('Context (data 10 min old)');
+  expect(seen(f)).toContain('20k/258k');
+  expect(seen(f)).toContain('Codex limits: unavailable, not signed in with ChatGPT');
+});
+
+test('Codex /rename saves the name when the Telegram topic cannot be changed and says so', async () => {
+  const f = fixture();
+  f.api.editForumTopic = async () => { throw new Error('Bad Request: not enough rights'); };
+  await f.command('/raf engineer codex');
+  await f.command('/rename Planned changes');
+  expect(f.actions).toContain('rename:Planned changes');
+  expect(f.hub['store'].get(SESSION)?.title).toBe('Planned changes');
+  expect(seen(f)).toContain('renamed to Planned changes and the name is saved, but the Telegram topic title was not changed: Bad Request: not enough rights');
+});
+
+test('Codex /mode offers only default and plan as working buttons', async () => {
+  const f = fixture();
+  const sent: { text: string; buttons: { text: string; data: string }[][] | undefined }[] = [];
+  f.api.sendMessage = async (_chat, _topic, text, _silent, _entities, buttons) => { sent.push({ text, buttons }); return { message_id: sent.length }; };
+  const answers: (string | undefined)[] = [];
+  f.api.answerCallbackQuery = async (_id, text) => { answers.push(text); return true; };
+  await f.command('/raf engineer codex');
+  await f.command('/mode');
+  const picker = sent.find(entry => entry.buttons)!;
+  expect(picker.buttons!.flat().map(button => button.text)).toEqual(['default', '✅ plan']);
+  const plan = picker.buttons!.flat()[1];
+  await f.hub['processUpdate'](f.api, buttonPress({ chatId: '-1001', fromId: '1234', messageId: 1, data: plan.data }));
+  while (f.hub['spawned'].size) await Promise.all([...f.hub['spawned']]);
+  expect(f.actions).toContain('mode:plan');
+  expect(f.sessionCalls).toEqual([]);
+  // A button of a stranger changes nothing.
+  await f.hub['processUpdate'](f.api, buttonPress({ chatId: '-1001', fromId: '999', messageId: 1, data: plan.data }));
+  while (f.hub['spawned'].size) await Promise.all([...f.hub['spawned']]);
+  expect(f.actions.filter(action => action === 'mode:plan')).toHaveLength(1);
+});
+
+test('Codex /stop and /run never reach the parked Claude session or raf', async () => {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  const claude: string[] = [];
+  let closed = false;
+  f.hub['conns'].add({ data: { sessionId: SESSION }, send: (text: string) => { claude.push(text); return 1; }, close: () => { closed = true; } } as never);
+  await f.command('/stop');
+  await f.command('/stop');
+  await f.command('/run');
+  expect(f.actions.filter(action => ['stop', 'prepare'].includes(action))).toEqual(['prepare', 'stop', 'stop', 'prepare']);
+  expect(f.sessionCalls).toEqual([]);
+  expect(claude).toEqual([]);
+  expect(closed).toBe(false);
 });
 
 test('Codex /rename changes the native thread name and existing Telegram topic', async () => {
