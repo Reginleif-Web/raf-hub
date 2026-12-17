@@ -38,7 +38,7 @@ export type CodexConversationOptions = {
   maxBufferBytes?: number;
   onThreadId?: (threadId: string) => void | Promise<void>;
 
-  telegramMcp?: { url: string; http_headers: Record<string, string>; tool_timeout_sec?: number };
+  telegramMcp?: { url: string; http_headers: Record<string, string>; tool_timeout_sec?: number; default_tools_approval_mode?: 'approve' };
   developerInstructions?: () => Promise<string | undefined>;
   onClose?: () => void;
   onApproval?: (request: CodexOwnerRequest) => Promise<CodexApprovalDecision>;

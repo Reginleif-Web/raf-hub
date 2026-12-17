@@ -457,6 +457,10 @@ export class Hub {
             http_headers: { Authorization: `Bearer ${token}` },
             // Same one-day allowance as the Claude Telegram question hook.
             tool_timeout_sec: 24 * 60 * 60,
+            // The conversation runs with approvalPolicy "never"; without this, a Codex home whose sandbox is not
+            // full access declines these tools ("MCP tool call requires approval"). They only ask the owner or attach
+            // files from the permitted folders, and the hub's token and turn checks stay in force.
+            default_tools_approval_mode: "approve",
           },
           onClose: () => { this.codexFileClients.delete(token); },
         };
