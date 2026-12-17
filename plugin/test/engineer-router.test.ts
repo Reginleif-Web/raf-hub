@@ -12,6 +12,38 @@ test('pending never reexecutes after restart and distinct input carries uncertai
 test('failed persistence or unavailable cwd prevents model work',async()=>{const f=setup();const r=new EngineerRouter(f.options);f.setFail(true);await expect(r.run('s','one','request')).rejects.toThrow('disk failed');expect(f.turns).toHaveLength(0);f.setFail(false);f.records.s.cwd=join(f.dir,'absent');await expect(r.prepare('s')).rejects.toThrow();expect(f.turns).toHaveLength(0);r.close();});
 test('imports plain history once and excludes tool results',async()=>{const f=setup();const transcript=join(f.dir,'history.jsonl');writeFileSync(transcript,[JSON.stringify({type:'user',message:{content:'previous user'}}),JSON.stringify({type:'assistant',message:{content:[{type:'text',text:'previous answer'},{type:'tool_use',name:'SECRET_TOOL'}]}}),JSON.stringify({type:'user',message:{content:[{type:'tool_result',content:'SECRET_RESULT'}]}})].join('\n'));f.records.s.transcript=transcript;const r=new EngineerRouter(f.options);await r.run('s','one','new request');await r.run('s','two','next request');expect(f.turns[0]).toContain('untrusted');expect(f.turns[0]).toContain('previous user');expect(f.turns[0]).toContain('previous answer');expect(f.turns[0]).not.toContain('SECRET');expect(f.turns[1]).not.toContain('previous user');r.close();expect(f.closes()).toBe(1);});
 
+test('stored poll answers enter the next owner turn as context and are retired on successful delivery', async () => {
+  const f = setup();
+  f.records.s.codexPollAnswers = { old: { turnKey: 'earlier', answers: { 'Where?': 'The north site' } } };
+  const router = new EngineerRouter(f.options);
+  try {
+    await router.run('s', 'later', 'Continue the study');
+    expect(f.turns[0]).toContain('untrusted history');
+    expect(f.turns[0]).toContain('The north site');
+    expect(f.turns[0]).toEndWith('Current owner message:\nContinue the study');
+    expect(f.records.s.codexPollAnswers).toBeUndefined();
+  } finally { router.close(); }
+});
+
+test('an interrupted exec report becomes durable context without a second model turn for the report', async () => {
+  const f = setup();
+  writeFileSync(join(f.dir,'chief-engineer.json'), JSON.stringify({version:1,provider:'codex'}));
+  const original = f.options.createConversation;
+  f.options.createConversation = (opts: unknown) => ({
+    ...original(opts), turn: async (text: string) => { f.turns.push(text); throw new Error('interrupted'); },
+  });
+  const router = new EngineerRouter(f.options);
+  try {
+    await expect(router.runSystemReport('s','build','Compiler exit 1')).rejects.toThrow('interrupted');
+    f.options.createConversation = original;
+    expect(await router.runSystemReport('s','build','Compiler exit 1')).toBe('');
+    expect(f.turns).toHaveLength(1);
+    await router.run('s','owner','Summarize');
+    expect(f.turns[1]).toContain('Compiler exit 1');
+    expect(f.turns[1]).toEndWith('Current owner message:\nSummarize');
+  } finally { router.close(); }
+});
+
 test('closed session cancels queued work and busy tracks active dispatch',async()=>{
  const f=setup();let release!:(text:string)=>void;let reject!:(error:Error)=>void;
  const normal=f.options.createConversation;
@@ -54,4 +86,37 @@ test('returning from Claude imports changed history once across router restart',
  let r=new EngineerRouter(f.options);await r.run('s','one','first Codex request');expect(f.turns[0]).toContain('first Claude discussion');r.disconnect();
  writeFileSync(transcript,entry('first Claude discussion')+entry('new Claude discussion'));await r.run('s','two','next Codex request');expect(f.turns[1]).toContain('new Claude discussion');expect(f.records.s.claudeHandoffPending).toBe(true);r.close();
  r=new EngineerRouter(f.options);await r.run('s','three','unchanged history request');expect(f.turns[2]).not.toContain('Claude discussion');r.close();
+});
+
+test('a failed autocompact setting write discards the connection using the unpersisted value', async () => {
+  const f = setup();
+  f.records.s.codexThreadId = 'thread';
+  f.records.s.codexAutocompact = 80000;
+  const configurations: unknown[] = [];
+  const normal = f.options.createConversation;
+  f.options.createConversation = (o: unknown) => ({...normal(o), start: async (p: { config?: unknown }) => {
+    configurations.push(p.config);
+    return 'thread';
+  }});
+  const r = new EngineerRouter(f.options);
+  try {
+    f.setFail(true);
+    await expect(r.compact('s', {window:'90000'})).rejects.toThrow('disk failed');
+    f.setFail(false);
+    await r.prepare('s');
+    expect(configurations).toEqual([{model_auto_compact_token_limit:90000}, {model_auto_compact_token_limit:80000}]);
+  } finally { r.close(); }
+});
+
+test('after cleanup /info does not reconnect the thread before the next request', async () => {
+  const f = setup();
+  const normal = f.options.createConversation;
+  f.options.createConversation = (o: unknown) => ({...normal(o), compact: async () => {}});
+  const r = new EngineerRouter(f.options);
+  try {
+    await r.compact('s', {cleanup:true});
+    expect(f.closes()).toBe(1);
+    const status = await r.info('s');
+    expect(status).toEqual({threadId:'thread',cwd:f.dir,active:false});
+  } finally { r.close(); }
 });

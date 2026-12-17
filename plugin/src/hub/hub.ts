@@ -22,18 +22,20 @@ import type { MachineDestination, RigConfirmation } from "./machine-outbox.ts";
 import type { Timers } from "../shared/timers.ts";
 
 import { randomUUID } from "crypto";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync } from "fs";
-import { basename, dirname, join } from "path";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync } from "fs";
+import { basename, dirname, join, relative, resolve, sep } from "path";
 import { z } from "zod";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { chunk, hasVisibleText } from "../shared/chunk.ts";
 import { notifies } from "../shared/notification.ts";
 import { isInside } from "../shared/config.ts";
 import { field } from "../shared/guards.ts";
 import { catalogOf, DEFAULT_LANGUAGE } from "../shared/i18n/index.ts";
 import { literal, toTelegram } from "../shared/markdown.ts";
-import { albums, kindOf } from "../shared/media.ts";
+import { albums, kindOf, MAX_CAPTION, MAX_UPLOAD } from "../shared/media.ts";
 import { PROTOCOL_VERSION, QUESTION_ACCEPTED_HEADER, QUESTION_STREAM_HEADER } from "../shared/protocol.ts";
-import { hookBody, pluginToHub, questionAsker, questionBody, sendFilesMessage, sendMessage, turnEndBody, turnFailedBody } from "../shared/protocol-schema.ts";
+import { askQuestion, hookBody, pluginToHub, questionAsker, questionBody, sendFilesMessage, sendMessage, turnEndBody, turnFailedBody } from "../shared/protocol-schema.ts";
 import { loadCards, saveCards } from "./cards.ts";
 import { loadPollOffset, savePollOffset } from "./poll-offset.ts";
 import { DEFAULT_CONFIG_DIR, defaultLoginAccount, isDefaultConfigDir } from "./default-account.ts";
@@ -64,8 +66,11 @@ import { RigEvents, RIG_POLL_MS } from "./rig-events.ts";
 import { hubCommit, RigLifecycle, startedCommit } from "./rig-lifecycle.ts";
 import { TerminalRelay } from "./terminal-relay.ts";
 import { TerminalInbox, transcriptMessageIds } from "./terminal-inbox.ts";
-import { EngineerRouter } from "./engineer-router.ts";
-import { CodexConversation, type CodexOwnerRequest } from "./codex-conversation.ts";
+import { CodexSessionStopped, EngineerRouter } from "./engineer-router.ts";
+import { runCodexReflection } from "./codex-reflection.ts";
+import type { CodexPendingReview } from "./sessions.ts";
+import { codexDelegationProfile } from "./codex-delegation.ts";
+import { CodexConversation, type CodexOwnerRequest, type CodexSendFiles } from "./codex-conversation.ts";
 
 // The queue id prefix of the start notice, "starting the session".
 const LAUNCH_NOTICE = "launch-";
@@ -201,7 +206,8 @@ type EndingResult = "ended" | "failed" | "not-running";
 type AnswerGroup = { api: TelegramApi; poll: Poll; index: number; messages: Message[]; parts: string[]; deadline: number; timer: ReturnType<typeof setTimeout> };
 type Batch = { api: TelegramApi; messages: Message[]; quietTimer: ReturnType<typeof setTimeout>; maxTimer: ReturnType<typeof setTimeout> };
 export type HubOptions = {
-  engineerRouter?: Pick<EngineerRouter, "provider" | "prepare" | "run" | "handoff" | "busy" | "close" | "disconnect" | "interrupt">;
+  engineerRouter?: Pick<EngineerRouter, "provider" | "prepare" | "run" | "handoff" | "busy" | "close" | "disconnect" | "stop" | "compact" | "mode" | "info" | "terminal" | "rename">
+    & Partial<Pick<EngineerRouter, "runSystemReport">>;
   port: number;
   sessionsFile: string;
   outboxFile: string;
@@ -417,11 +423,15 @@ export class Hub {
   private timers: Timers;
   private terminals?: TerminalRelay;
   private terminalInbox?: TerminalInbox;
-  private engineers?: Pick<EngineerRouter, "provider" | "prepare" | "run" | "handoff" | "busy" | "close" | "disconnect" | "interrupt">;
+  private engineers?: HubOptions["engineerRouter"] & { reflect?: EngineerRouter["reflect"] };
   private engineerSwitch = false;
   private engineerSwitchDone?: Promise<void>;
   private codexRunning = new Set<string>();
-  private codexApprovals = new Map<string, { sessionId: string; answer: (decision: "allow" | "deny") => void }>();
+  private codexFileClients = new Map<string, string>();
+  private codexImages = new Map<string, ReadonlySet<string>>();
+  private codexQuestionTurns = new Map<string, { key: string; cancellation: AbortController }>();
+  private codexReviews = new Map<string, AbortController>();
+
 
   constructor(private opts: HubOptions) {
     this.timers = opts.timers ?? realTimers;
@@ -430,17 +440,34 @@ export class Hub {
     this.engineers = opts.engineerRouter ?? (opts.rigDir ? new EngineerRouter({
       rigDir: opts.rigDir,
       sessions: { get: id => this.store.get(id), patch: (id, fields) => this.store.patch(id, fields) },
-      createConversation: options => new CodexConversation({ ...options, timers: this.timers }),
-      onApproval: (id, request) => this.codexApproval(id, request),
+      createConversation: (options, sessionId) => {
+        const token = randomUUID();
+        this.codexFileClients.set(token, sessionId);
+        return new CodexConversation({
+          ...options, timers: this.timers,
+          developerInstructions: () => codexDelegationProfile(opts.rigDir!, this.timers),
+          telegramMcp: {
+            url: `http://127.0.0.1:${this.port}/engineer/files`,
+            http_headers: { Authorization: `Bearer ${token}` },
+            // Same one-day allowance as the Claude Telegram question hook.
+            tool_timeout_sec: 24 * 60 * 60,
+          },
+          onClose: () => { this.codexFileClients.delete(token); },
+        });
+      },
+
       onQuestion: async (id, request) => {
         const questions = z.array(z.object({ id: z.string(), header: z.string(), question: z.string(), options: z.array(z.object({ label: z.string(), description: z.string() })) })).parse(request.params.questions);
-        const answer = await this.askQuestion(id, questions.map(q => ({ ...q, multiSelect: false })), request.signal);
+        const ownerTurn = this.codexQuestionTurns.get(id);
+        if (!ownerTurn) return {};
+        const signal = AbortSignal.any([ownerTurn.cancellation.signal, request.signal]);
+        const answer = await this.askQuestion(id, questions.map(q => ({ ...q, multiSelect: false })), signal, undefined, undefined, ownerTurn.key);
         if (answer.decision !== "allow") return {};
         return Object.fromEntries(questions.map(q => [q.id, { answers: [answer.answers[q.question] ?? ""] }]));
       },
     }) : undefined);
     if (opts.rigDir) this.terminals = new TerminalRelay({ directory: join(opts.rigDir, "terminals"),
-      known: sid => Boolean(this.store.get(sid)), watch: sid => this.store.get(sid)?.enabled === true, connected: sid => this.isConnected(sid),
+      known: sid => Boolean(this.store.get(sid)), watch: sid => this.engineers?.provider() !== "codex" && this.store.get(sid)?.enabled === true, connected: sid => this.isConnected(sid),
       show: (sid, text, entities, buttons, generation) => this.upsertCard(sid, `terminal-${sid}-${generation}`, text, entities, true, buttons, true, undefined, "action"),
       warn: text => this.log.warn(text), timers: this.timers });
     this.outbox = new Outbox(opts.outboxFile, opts.log);
@@ -514,6 +541,7 @@ export class Hub {
         sendFile: (sid, path, name, kind) => this.sendExecFile(sid, path, name, kind),
         ...(opts.execFileLimit ? { fileLimit: opts.execFileLimit } : {}),
         report: (sid, content, meta, onSent) => this.reportExec(sid, { content, meta, onSent }),
+        reportCodex: (sid, execId, content) => this.reportExecToCodex(sid, execId, content),
         timers: this.timers,
         checkMs: opts.execCheckMs ?? EXEC_CHECK_MS,
         cardMs: opts.execCardMs ?? EXEC_CARD_MS,
@@ -582,6 +610,7 @@ export class Hub {
     this.machineQueries++;
     this.spawn(this.readLanguage().then(() => this.refreshFeatures()).finally(() => this.endMachineQuery()));
     this.spawn(this.rigTick());
+    this.spawn(this.resumeCodexReviews());
     this.armIdle();
     if (this.opts.api) void this.pollLoop(this.opts.api);
     else this.log.error("no TELEGRAM_BOT_TOKEN — not polling Telegram");
@@ -591,6 +620,7 @@ export class Hub {
   async stop(): Promise<void> {
     if (!this.running) return;
     this.running = false;
+    for (const review of this.codexReviews.values()) review.abort();
     this.engineers?.close();
     this.clearTimer(this.rigTimer);
     // Polling stops first, so no batch starts after the flush.
@@ -647,6 +677,10 @@ export class Hub {
       return new Response("upgrade required", { status: 426 });
     }
     this.requestsTaken++;
+    if (url.pathname === "/engineer/files") {
+      server.timeout(req, 0);
+      return this.codexFilesRequest(req);
+    }
     if (url.pathname === "/health") return Response.json({ ok: true, pid: process.pid });
     if (url.pathname === "/hook" && req.method === "POST") {
       const body = hookBody.safeParse(await req.json().catch(() => undefined));
@@ -689,6 +723,10 @@ export class Hub {
       const { messagingSocket, session_id: hookSession, tool_input, tool_use_id } = r.data;
       const sessionId = this.questionSession(messagingSocket, hookSession);
       if (!this.store.get(sessionId)?.enabled) return Response.json({ decision: "none" });
+      if (this.engineers?.provider() === "codex") {
+        this.takeCall(sessionId, tool_use_id);
+        return Response.json({ decision: "deny", reason: "Codex is handling this Telegram topic. Leave this question for the active engineer." });
+      }
       // A stopping hub opens no poll: the next hub could not answer it.
       if (!this.running) {
         this.takeCall(sessionId, tool_use_id);
@@ -1230,14 +1268,14 @@ ${msg.text}`);
       await api.removeKeyboard(groupId, press.messageId).catch(e => this.log.warn(`removing the buttons failed: ${e}`));
       return;
     }
-    const codex = this.codexApprovals.get(p.requestId);
-    const ws = codex ? undefined : this.connOf(p.sessionId);
-    const delivered = codex?.sessionId === p.sessionId || ws !== undefined;
+
+    const ws = this.connOf(p.sessionId);
+    const delivered = ws !== undefined;
     const outcome = delivered ? (behavior === "allow" ? this.m().permissionAllowed : this.m().permissionDenied) : this.m().permissionNotDelivered;
     if (delivered) {
       this.permissions.delete(m[1]);
-      if (codex) codex.answer(behavior);
-      else if (ws) this.send(ws, { type: "permissionReply", requestId: p.requestId, behavior });
+
+      this.send(ws, { type: "permissionReply", requestId: p.requestId, behavior });
       this.log.info(`permission ${p.requestId} of session ${p.sessionId}: ${behavior} by ${press.fromId}`);
     }
     await api.answerCallbackQuery(press.id, outcome).catch(e => this.log.warn(`answering a button press failed: ${e}`));
@@ -1255,10 +1293,11 @@ ${msg.text}`);
   // session are served one after another: a later one waits unseen until the
   // earlier one ends, and an older poll is never ended by a newer one.
   // stream: where each accepted answer goes at once, for a hook that reads them (see QuestionFrame).
-  private askQuestion(sessionId: string, questions: AskQuestion[], signal: AbortSignal, toolUseId?: string, stream?: (frame: QuestionFrame) => boolean): Promise<QuestionDecision> {
+  private askQuestion(sessionId: string, questions: AskQuestion[], signal: AbortSignal, toolUseId?: string,
+    stream?: (frame: QuestionFrame) => boolean, codexTurnKey?: string): Promise<QuestionDecision> {
     const key = randomUUID().replaceAll("-", "").slice(0, PERMISSION_KEY_CHARS);
     return new Promise(resolve => {
-      const p: Poll = { key, sessionId, toolUseId, started: false, questions, answers: {}, index: 0, checked: new Set(), messageIds: [], outcomes: [], taken: [], heldIds: [], stream, done: false, resolve };
+      const p: Poll = { key, sessionId, toolUseId, codexTurnKey, started: false, questions, answers: {}, index: 0, checked: new Set(), messageIds: [], outcomes: [], taken: [], heldIds: [], stream, done: false, resolve };
       this.polls.set(key, p);
       this.takeCall(sessionId, toolUseId);
       if (signal.aborted) {
@@ -1393,9 +1432,12 @@ ${msg.text}`);
   // restart carry nothing, since they drop the answers.
   private async finishPoll(p: Poll, ending: QuestionDecision | Refusal, outcome: string, advance = true): Promise<void> {
     if (p.done) return;
-    p.done = true;
     const carried = typeof ending === "function" && Object.keys(p.answers).length > 0;
     const decision: QuestionDecision = typeof ending === "function" ? { decision: "deny", reason: ending(p.answers) } : ending;
+    if (p.codexTurnKey && (decision.decision === "allow" || (decision.decision === "deny" && decision.reason === CANCEL_REASON))) {
+      this.saveCodexPoll(p, decision.decision === "allow" ? p.answers : undefined, true);
+    }
+    p.done = true;
     // The poll has no more answers to stream; what it holds goes with it.
     p.stream = undefined;
     // Words kept in the inbox for the answers of this poll: the answers are with the agent (or dropped by the
@@ -1442,7 +1484,12 @@ ${msg.text}`);
 
   private async answerPoll(p: Poll, answer: string): Promise<void> {
     const q = p.questions[p.index];
-    p.answers[q.question] = answer;
+    const answers = { ...p.answers, [q.question]: answer };
+    if (p.codexTurnKey) {
+      this.saveCodexPoll(p, answers);
+      this.markHeldSeen(p);
+    }
+    p.answers = answers;
     // A hook that reads the stream has the answer the moment it is accepted, so a hub killed after this cannot
     // take it back. The frame goes first, then the words are marked seen: the other order could lose them.
     if (p.stream?.({ answered: { question: q.question, answer } })) this.markHeldSeen(p);
@@ -1460,6 +1507,14 @@ ${msg.text}`);
       return;
     }
     await this.finishPoll(p, { decision: "allow", answers: { ...p.answers } }, answerLine(answer));
+  }
+
+  private saveCodexPoll(p: Poll, answers?: Record<string, string>, complete = false): void {
+    if (!p.codexTurnKey) return;
+    const pending = { ...this.store.get(p.sessionId)?.codexPollAnswers };
+    if (answers) pending[p.key] = { turnKey: p.codexTurnKey, answers, complete };
+    else delete pending[p.key];
+    this.store.patch(p.sessionId, { codexPollAnswers: Object.keys(pending).length ? pending : undefined });
   }
 
   // A button under a question. The poll changes before any await, so a
@@ -2096,11 +2151,13 @@ ${msg.text}`);
     }
     if (press?.data.startsWith("x:")) return this.onExecPress(api, press);
     if (press?.data.startsWith("t:")) {
-      const outcome = this.terminals ? await this.terminals.press(press.data) : "Terminal relay is not installed";
+      const outcome = this.engineers?.provider() === "codex" ? this.m().engineerPreviousTerminal
+        : this.terminals ? await this.terminals.press(press.data) : "Terminal relay is not installed";
       await api.answerCallbackQuery(press.id, outcome).catch(error => this.log.warn(`terminal button: ${String(error)}`));
       return;
     }
     if (press?.data.startsWith("rig-disable:")) return this.onRigDisablePress(api, press);
+    if (press?.data.startsWith("cm:")) return this.onCodexModePress(api, press);
     if (press?.data.startsWith("m:")) return this.onModePress(api, press);
     if (press?.data.startsWith(POLL_PREFIX) && cfg.groupId) return this.onPollPress(api, cfg.groupId, press);
     if (press && cfg.groupId) return this.onPermissionPress(api, cfg.groupId, press);
@@ -2124,17 +2181,14 @@ ${msg.text}`);
       this.log.info(`message ${m.message_id} replies to ${r.message_id}: ${quote}; fields ${Object.keys(m).join(", ")}`);
     }
     const hubCmd = m.text !== undefined ? hubCommandOf(m.text, this.botUsername) : undefined;
-    if (hubCmd && this.engineers?.provider() === "codex" && ["run", "stop", "compact", "mode", "cleanup", "info", "terminal"].includes(hubCmd.name)) {
-      try {
-        if (hubCmd.name === "stop") {
-          await this.engineers.interrupt(route.sessionId);
-          this.notice(route.sessionId, this.m().engineerInterrupted, "info");
-        } else if (hubCmd.name === "run") {
-          await this.engineers.prepare(route.sessionId);
-          this.notice(route.sessionId, this.m().engineerReady, "info");
-        } else this.notice(route.sessionId, this.m().engineerCodexCommand({ command: hubCmd.name }), "info");
-      } catch (error) { this.notice(route.sessionId, this.m().engineerFailure({ reason: error instanceof Error ? error.message : String(error) }), "warning"); }
-      return;
+    if (hubCmd && this.engineerSwitchDone) await this.engineerSwitchDone;
+    if (hubCmd && this.engineers?.provider() === "codex" && ["run", "stop", "compact", "mode", "cleanup", "info", "terminal", "rename"].includes(hubCmd.name)) {
+      return this.onCodexCommand(api, route.sessionId, hubCmd, m, this.engineers);
+    }
+    // Shell work is independent of the model's turn. Waiting for that turn here would
+    // also block the Telegram updates that can answer its poll or stop it.
+    if (hubCmd && this.engineers?.provider() === "codex" && ["pwsh", "cmd", "bash"].includes(hubCmd.name)) {
+      return this.onHubCommand(route.sessionId, hubCmd, m);
     }
     if (hubCmd?.name === "terminal") {
       try {
@@ -2378,14 +2432,36 @@ ${msg.text}`);
           // Telegram message ids are stable across batching and restart. A batch key would change
           // when only part of an acknowledged batch is restored and could execute an action twice.
           for (const message of messages) {
+            this.codexReviews.get(sessionId)?.abort();
             const key = String(message.message_id);
-            const content = await this.itemContent(api, isInterrupt(message) ? withoutInterrupt(message) : message);
-            const answer = await this.engineers.run(sessionId, key, content);
-            this.enqueue(sessionId, `codex-${sessionId}-${key}`, answer, true, true);
+            const images: string[] = [];
+            const content = await this.itemContent(api, isInterrupt(message) ? withoutInterrupt(message) : message, images);
+            this.codexImages.set(sessionId, new Set(images));
+            const questions = new AbortController();
+            this.codexQuestionTurns.set(sessionId, { key, cancellation: questions });
+            let answer: string | undefined;
+            let completedTurn = false;
+            try {
+              answer = await this.engineers.run(sessionId, key, content, images,
+                this.opts.rigDir ? () => { completedTurn = true; } : undefined,
+                (itemId, text) => this.enqueue(sessionId, `codex-progress-${sessionId}-${key}-${itemId}`, text, false, true));
+            } catch (error) {
+              if (!(error instanceof CodexSessionStopped)) throw error;
+              // The owner cancelled this turn. Later messages in the same batch still need delivery.
+            } finally {
+              questions.abort();
+              this.codexQuestionTurns.delete(sessionId);
+            }
+            if (answer !== undefined) this.enqueue(sessionId, `codex-${sessionId}-${key}`, answer, true, true);
             this.terminalInbox?.seen([message.message_id]);
             this.deliveredItems.add(message);
+            const review = completedTurn ? this.store.get(sessionId)?.codexReview : undefined;
+            if (review?.ownerKey === key) this.spawn(this.reflectCodex(sessionId, review));
           }
-        } finally { this.codexRunning.delete(sessionId); }
+        } finally {
+          this.codexImages.delete(sessionId);
+          this.codexRunning.delete(sessionId);
+        }
         return;
       }
     } catch (error) {
@@ -2463,17 +2539,20 @@ ${msg.text}`);
   }
 
   // A message of a batch: its own text first, then its files named.
-  private async itemContent(api: TelegramApi, m: Message): Promise<string> {
-    const text = m.text ?? m.caption ?? (m.rich_message ? await this.richContent(api, m.rich_message) : undefined);
-    const mark = await this.fileMark(api, m);
+  private async itemContent(api: TelegramApi, m: Message, images?: string[]): Promise<string> {
+    const text = m.text ?? m.caption ?? (m.rich_message ? await this.richContent(api, m.rich_message, images) : undefined);
+    const mark = await this.fileMark(api, m, images);
     return withContext(m, [text, mark].filter(s => s !== undefined && s !== "").join(" "), this.botId);
   }
 
-  private async fileMark(api: TelegramApi, m: Message): Promise<string | undefined> {
+  private async fileMark(api: TelegramApi, m: Message, images?: string[]): Promise<string | undefined> {
     const best = m.photo?.at(-1);
     if (best) {
       try {
-        return `(photo: ${await api.downloadFile(best.file_id, this.opts.inboxDir)})`;
+        const path = await api.downloadFile(best.file_id, this.opts.inboxDir);
+        if (!images) return `(photo: ${path})`;
+        images.push(path);
+        return m.caption ? undefined : "(photo)";
       } catch (e) {
         this.log.warn(`photo download failed: ${e}`);
         return media("photo", undefined, best.file_id);
@@ -2557,6 +2636,116 @@ ${msg.text}`);
       this.notice(sessionId, result === "queued" ? msg.compactQueued : msg.compactPending, result === "queued" ? "info" : "warning");
     } catch (error) { this.notice(sessionId, msg.compactFailed({ error: error instanceof Error ? error.message : String(error) }), "warning"); }
     return true;
+  }
+
+  private async onCodexCommand(api: TelegramApi, sessionId: string, cmd: HubCommand, message: Message, engineer: NonNullable<HubOptions["engineerRouter"]>): Promise<void> {
+    const m = this.m();
+    const say = (text: string) => this.notice(sessionId, text, "info");
+    const warn = (text: string) => this.notice(sessionId, text, "warning");
+    const failed = (error: unknown) => warn(this.m().engineerFailure({ reason: literal(error instanceof Error ? error.message : String(error)) }));
+    switch (cmd.name) {
+      case "stop": {
+        this.codexReviews.get(sessionId)?.abort();
+        try {
+          const stopped = engineer.stop(sessionId);
+          if (this.store.get(sessionId)?.codexReview) this.store.patch(sessionId, { codexReview: undefined });
+          return say(stopped ? m.sessionEnded : m.sessionNotRunning);
+        } catch (error) { return failed(error); }
+      }
+      case "run":
+        if (cmd.args) return warn(m.engineerCodexAccount);
+        return engineer.prepare(sessionId).then(() => say(this.m().engineerReady), failed);
+      case "mode":
+        return this.setCodexMode(sessionId, cmd.args.toLowerCase(), engineer);
+      case "rename": {
+        const name = cmd.args.replace(/\s+/g, " ").trim();
+        if (!name) return say(m.renameHint);
+        this.spawn(this.queueCodexControl(sessionId, async () => {
+          await engineer.rename(sessionId, name);
+          const record = this.store.get(sessionId);
+          const groupId = this.opts.config().groupId;
+          if (record && groupId && record.title !== name) await this.renameTopic(api, groupId, sessionId, record, name);
+          say(this.m().renameDone({ name: literal(name) }));
+        }).catch(failed));
+        return;
+      }
+      case "info":
+        this.spawn(engineer.info(sessionId).then(status => {
+          const current = this.m();
+          const notice = [current.engineerCodexStatus({ thread: literal(status.threadId), model: literal(status.model ?? current.modeUnknown), cwd: literal(status.cwd), active: status.active })];
+          if (status.tokens) notice.push(current.engineerCodexTokens(status.tokens));
+          for (const window of status.limits ?? []) {
+            const reset = window.resetsAt === null ? undefined : Date.parse(window.resetsAt);
+            const now = this.timers.now();
+            notice.push(current.infoLimitLine({ name: current.engineerCodexWindow({ minutes: window.windowMinutes }),
+              percent: reset !== undefined && reset <= now ? 0 : Math.round(window.usedPercent),
+              resetIn: reset !== undefined && reset > now ? current.engineerCodexWindow({ minutes: Math.ceil((reset - now) / (60 * MS_PER_SECOND)) }) : undefined }));
+          }
+          say(notice.join("\n"));
+        }, failed));
+        return;
+      case "terminal": {
+        if (cmd.args.startsWith("text ")) {
+          if (!await this.toPoll(api, sessionId, { ...message, text: cmd.args.slice(5) })) return;
+          return warn(m.engineerCodexTerminalInput);
+        }
+        if (cmd.args && cmd.args !== "refresh" && cmd.args !== "screen") return warn(m.engineerCodexTerminalInput);
+        const status = engineer.terminal(sessionId);
+        return say([m.engineerCodexTerminal({ active: status.active || this.codexRunning.has(sessionId) }), status.output && literal(status.output)].filter(Boolean).join("\n\n"));
+      }
+      case "compact":
+      case "cleanup": {
+        const autocompact = cmd.name === "compact" ? autocompactArg(cmd.args) : undefined;
+        if (autocompact && ("refused" in autocompact || (autocompact.window !== "auto" && !Number.isSafeInteger(Number(autocompact.window))))) return warn(m.autocompactInvalid);
+        const window = autocompact && "window" in autocompact ? autocompact.window : undefined;
+        const cleanup = cmd.name === "cleanup";
+        const prompt = window ? undefined : cmd.args;
+        const input = { ...(cleanup ? { cleanup } : {}), ...(window ? { window } : prompt ? { prompt } : {}) };
+        if (prompt) say(m.engineerCodexCompactPrompt);
+        const start = window ? m.autocompactRunning : cleanup ? m.cleanupRunning : m.compactRunning;
+        return this.sessionAction(sessionId, start, async () => {
+          try {
+            await this.queueCodexControl(sessionId, async () => {
+              if (cleanup) this.codexReviews.get(sessionId)?.abort();
+              await engineer.compact(sessionId, input);
+              if (cleanup && this.store.get(sessionId)?.codexReview) this.store.patch(sessionId, { codexReview: undefined });
+            });
+            return { ok: true, value: undefined };
+          }
+          catch (error) { return { ok: false, error: { kind: "failure", message: error instanceof Error ? error.message : String(error) } }; }
+        }, (_value, current) => ({ kind: "info", text: window ? current.autocompactDone({ window }) : cleanup ? current.engineerCodexCleanup : current.engineerCodexCompacted }));
+      }
+    }
+  }
+
+  private queueCodexControl(sessionId: string, task: () => Promise<void>): Promise<void> {
+    const operation = this.flushBatch(sessionId).then(task);
+    const barrier = operation.catch(() => {});
+    this.batchSends.set(sessionId, barrier);
+    this.spawn(barrier.then(() => { if (this.batchSends.get(sessionId) === barrier) this.batchSends.delete(sessionId); }));
+    return operation;
+  }
+
+  private setCodexMode(sessionId: string, args: string, engineer: NonNullable<HubOptions["engineerRouter"]>): void {
+    const requested = args === "plan" ? "plan" : ["default", "auto", "dontask"].includes(args) ? "default" : undefined;
+    if (args && !requested) return this.notice(sessionId, this.m().engineerCodexModes, "info");
+    this.spawn(this.queueCodexControl(sessionId, async () => {
+      const current = await engineer.mode(sessionId, requested);
+      const m = this.m();
+      if (requested) return this.notice(sessionId, m.modeCurrent({ mode: current }), "info");
+      const shown = toTelegram(`${m.modeCurrent({ mode: current })}\n${m.engineerCodexModes}`);
+      const buttons = (["default", "plan"] as const).map(mode => [{ text: `${mode === current ? "✅ " : ""}${mode}`, data: `cm:${sessionId}:${mode}` }]);
+      if (this.outbox.add(`codex-modes-${randomUUID()}`, sessionId, [{ text: shown.text, silent: true, buttons, entities: shown.entities }])) this.spawn(this.pump(sessionId));
+    }).catch(error => this.notice(sessionId, this.m().engineerFailure({reason: literal(error instanceof Error ? error.message : String(error))}), "warning")));
+  }
+
+  private async onCodexModePress(api: TelegramApi, press: { id: string; data: string }): Promise<void> {
+    const match = /^cm:([\da-f-]{36}):(default|plan)$/.exec(press.data);
+    const sessionId = match?.[1];
+    const mode = match?.[2];
+    const engineer = this.engineers;
+    if (sessionId && mode && engineer?.provider() === "codex" && !this.engineerSwitchDone && this.store.get(sessionId)) this.setCodexMode(sessionId, mode, engineer);
+    await api.answerCallbackQuery(press.id).catch(error => this.log.warn(`answering a mode button failed: ${error}`));
   }
 
   // Every session action is one `rig session` call; rig does the work, the hub shows what it said.
@@ -3171,7 +3360,10 @@ ${msg.text}`);
           this.machineOutbox.deleteConfirmation(key);
         }
       });
-      if (this.running) await this.rigStage("lifecycle", async () => { this.rigLifecycle?.check(); });
+      if (this.running) await this.rigStage("lifecycle", async () => {
+        this.rigLifecycle?.check();
+        if (this.engineers?.provider() === "codex" && !this.engineers.busy()) this.execs?.retryCodexReports();
+      });
       if (this.running) this.maybeExit();
     } catch (error) { this.log.warn(`rig tick: ${String(error)}`); }
     finally {
@@ -3180,21 +3372,128 @@ ${msg.text}`);
     }
   }
 
-  private codexApproval(sessionId: string, request: CodexOwnerRequest): Promise<"allow" | "deny"> {
-    const requestId = `codex-${randomUUID()}`;
-    return new Promise(resolve => {
-      const finish = (decision: "allow" | "deny") => {
-        request.signal.removeEventListener("abort", aborted);
-        this.codexApprovals.delete(requestId);
-        for (const [key, permission] of this.permissions) if (permission.requestId === requestId) this.permissions.delete(key);
-        resolve(request.signal.aborted ? "deny" : decision);
-      };
-      const aborted = () => finish("deny");
-      if (request.signal.aborted) return resolve("deny");
-      this.codexApprovals.set(requestId, { sessionId, answer: finish });
-      request.signal.addEventListener("abort", aborted, { once: true });
-      this.askPermission(sessionId, { type: "permission", requestId, toolName: request.method, description: String(request.params.reason ?? request.method), inputPreview: JSON.stringify(request.params) });
+  private async resumeCodexReviews(): Promise<void> {
+    if (!this.opts.rigDir || this.engineers?.provider() !== "codex") return;
+    await Promise.all(this.store.codexReviews().map(async ([id, review]) => {
+      this.enqueue(id, `codex-${id}-${review.ownerKey}`, review.answer, true, true);
+      await this.reflectCodex(id, review);
+    }));
+  }
+
+  private async reflectCodex(sessionId: string, review: CodexPendingReview): Promise<void> {
+    const rigDir = this.opts.rigDir;
+    const reflect = this.engineers?.reflect;
+    const cwd = this.store.get(sessionId)?.cwd;
+    const previous = this.codexReviews.get(sessionId);
+    if (!this.running || !cwd || !rigDir || !reflect || (previous && !previous.signal.aborted)) return;
+    const cancellation = new AbortController();
+    this.codexReviews.set(sessionId, cancellation);
+    const current = () => this.store.get(sessionId)?.codexReview?.turnId === review.turnId;
+    try {
+      const feedback = review.feedback ?? await runCodexReflection(rigDir, {
+        cwd, session_id: sessionId, turn_id: review.turnId, owner_text: review.ownerText, last_assistant_message: review.answer,
+        items: review.items, history: review.history, origin: "owner",
+      }, invocation => (this.opts.runRig ?? runRig)(invocation, cancellation.signal));
+      if (cancellation.signal.aborted || !this.running || !current() || this.codexRunning.has(sessionId)) return;
+      if (feedback) {
+        if (review.feedback === undefined) this.store.patch(sessionId, { codexReview: { ...review, feedback } });
+        const followup = await reflect.call(this.engineers, sessionId, review.ownerKey, review.threadId, feedback);
+        if (followup && this.running && current()) this.enqueue(sessionId, `codex-reflection-${sessionId}-${review.ownerKey}`, followup, true, true);
+      }
+      if (this.running && current()) this.store.patch(sessionId, { codexReview: undefined });
+    } catch (error) {
+      if (!cancellation.signal.aborted) {
+        this.log.warn(`Codex reflection failed: ${error instanceof Error ? error.message : String(error)}`);
+        // A claimed review is never billed twice. Keep a saved verdict across a transport failure.
+        if (current() && this.store.get(sessionId)?.codexReview?.feedback === undefined) this.store.patch(sessionId, { codexReview: undefined });
+      }
+    } finally {
+      if (this.codexReviews.get(sessionId) === cancellation) this.codexReviews.delete(sessionId);
+    }
+  }
+
+  private async codexFilesRequest(req: Request): Promise<Response> {
+    const auth = req.headers.get("authorization");
+    const token = auth?.startsWith("Bearer ") ? auth.slice(7) : "";
+    const sessionId = this.codexFileClients.get(token);
+    if (!sessionId) return new Response("Unauthorized", { status: 401 });
+    if (req.method !== "POST") return new Response(null, { status: 405, headers: { Allow: "POST" } });
+    const mcp = new McpServer({ name: "raf-telegram", version: "1.0.0" });
+    const active = () => this.running && this.codexFileClients.get(token) === sessionId && this.engineers?.provider() === "codex";
+    mcp.registerTool("tg_ask_user", {
+      description: "Ask a question with buttons in the current Telegram topic and wait for the owner's answer. Use for decisions and explicit requests for a poll. Supports custom answers and selecting more than one option. Do not use for ordinary tool permissions.",
+      inputSchema: { questions: z.array(askQuestion).min(1) },
+    }, async ({ questions }, extra) => {
+      const ownerTurn = this.codexQuestionTurns.get(sessionId);
+      if (!active() || !ownerTurn || !this.store.get(sessionId)?.topicId) {
+        return { isError: true, content: [{ type: "text", text: "No active Telegram turn." }] };
+      }
+      if (new Set(questions.map(question => question.question)).size !== questions.length) {
+        return { isError: true, content: [{ type: "text", text: "Each question must have different wording." }] };
+      }
+      const signal = AbortSignal.any([ownerTurn.cancellation.signal, req.signal, extra.signal]);
+      const answer = await this.askQuestion(sessionId, questions, signal, undefined, undefined, ownerTurn.key);
+      return { content: [{ type: "text", text: JSON.stringify(answer) }] };
     });
+    mcp.registerTool("tg_send_file", {
+      description: "Attach local files, including photos, to the current Telegram topic when the owner asks to see them. Relative paths are resolved in the project.",
+      inputSchema: { paths: z.array(z.string().min(1)).min(1), caption: z.string().optional(), as_document: z.boolean().optional() },
+    }, args => {
+      if (!active() || !this.codexImages.has(sessionId)) {
+        return { isError: true, content: [{ type: "text", text: "No active Telegram turn." }] };
+      }
+      try {
+        return { content: [{ type: "text", text: this.codexSendFiles(sessionId, args) }] };
+      } catch (error) {
+        return { isError: true, content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }] };
+      }
+    });
+    const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
+    try {
+      await mcp.connect(transport);
+      return await transport.handleRequest(req);
+    } finally { await mcp.close(); }
+  }
+
+  private codexSendFiles(sessionId: string, args: CodexSendFiles): string {
+    const session = this.store.get(sessionId);
+    if (!session?.cwd || !session.topicId || !this.opts.api || !this.opts.config().groupId) {
+      throw new Error("The current project has no Telegram topic.");
+    }
+    const caption = toTelegram(args.caption ?? "");
+    if (caption.text.length > MAX_CAPTION) throw new Error(`Telegram captions are limited to ${MAX_CAPTION} characters.`);
+    const cwd = realpathSync(session.cwd);
+    const state = realpathSync(dirname(this.opts.outboxFile));
+    const files = args.paths.map(path => {
+      const actual = realpathSync(resolve(cwd, path));
+      const fromInbox = this.codexImages.get(sessionId)?.has(resolve(cwd, path)) === true && isInside(realpathSync(this.opts.inboxDir), actual);
+      const projectPath = relative(cwd, actual).split(sep).map(part => part.toLowerCase());
+      if (!fromInbox && (!isInside(cwd, actual) || isInside(state, actual) && state !== cwd
+        || projectPath.some(part => [".git", ".codex", ".claude", ".aws", ".ssh"].includes(part) || part === ".env" || part.startsWith(".env.")))) {
+        throw new Error(`Cannot attach ${path}: the file is outside the permitted project and inbox files.`);
+      }
+      const stat = statSync(actual);
+      if (!stat.isFile() || !stat.size || stat.size > MAX_UPLOAD) throw new Error(`Cannot attach ${path}: invalid file or Telegram upload size.`);
+      return { path: actual, name: basename(path), size: stat.size };
+    });
+    const id = randomUUID();
+    const dir = join(this.opts.filesDir, id);
+    const copies: OutFile[] = [];
+    try {
+      mkdirSync(dir, { recursive: true });
+      for (const [index, file] of files.entries()) {
+        const path = join(dir, `${index}-${file.name}`);
+        copies.push({ ...file, path, kind: args.as_document ? "document" : kindOf(file.name, file.size) });
+        copyFileSync(file.path, path);
+      }
+      const pieces = albums(copies).map((group, index) => filesPiece(group, index === 0 && hasVisibleText(caption.text) ? caption : undefined, false));
+      if (!this.outbox.add(id, sessionId, pieces)) throw new Error("Could not queue the Telegram attachment.");
+    } catch (error) {
+      this.dropFiles(copies);
+      throw error;
+    }
+    this.spawn(this.pump(sessionId));
+    return `Queued ${copies.length} file(s) for this Telegram topic.`;
   }
 
   private async onEngineerCommand(provider: "claude" | "codex" | undefined, message: Message, destination: MachineDestination): Promise<void> {
@@ -3229,12 +3528,15 @@ ${msg.text}`);
           answer(literal(rigErrorText(selected.error, this.m())), true); return;
         }
         if (provider === "claude") {
+          for (const review of this.codexReviews.values()) review.abort();
+          for (const [id] of this.store.codexReviews()) this.store.patch(id, { codexReview: undefined });
           // Each topic imports its own Codex history lazily on the next owner message.
           this.engineers.disconnect();
         }
       }
       this.machineOutbox.markHandled(id);
       answer(this.m().engineerSelected({ provider }));
+      if (provider === "codex") this.execs?.retryCodexReports();
     } catch (error) {
       answer(this.m().engineerFailure({ reason: error instanceof Error ? error.message : String(error) }), true);
     } finally { this.engineerSwitch = false; this.engineerSwitchDone = undefined; release(); }
@@ -3342,9 +3644,10 @@ ${msg.text}`);
     const rec = this.store.get(sessionId);
     const cwd = rec?.cwd ?? (this.opts.projectsDir ? sessionCwd(sessionId, this.opts.projectsDir) : undefined);
     if (!cwd) return this.notice(sessionId, this.m().execNoCwd, "warning");
+    const originProvider = this.engineers?.provider() ?? "claude";
     this.log.info(`/${name} for session ${sessionId}, message ${m.message_id}`);
     this.turnModeOn(sessionId);
-    this.execs.command(sessionId, name, text, cwd, { chatId: String(m.chat.id), messageId: m.message_id, date: m.date });
+    this.execs.command(sessionId, name, text, cwd, { chatId: String(m.chat.id), messageId: m.message_id, date: m.date }, originProvider);
   }
 
   private async onExecPress(api: TelegramApi, press: { id: string; data: string; fromId: string }): Promise<void> {
@@ -3363,7 +3666,7 @@ ${msg.text}`);
     const sessionId = match?.[1];
     const mode = match?.[2] ? PERMISSION_MODES.find(value => value.toLowerCase() === match[2]?.toLowerCase()) : undefined;
     const cfg = this.opts.config();
-    if (!sessionId || !mode || !this.store.get(sessionId)) {
+    if (!sessionId || !mode || this.engineers?.provider() === "codex" || this.engineerSwitchDone || !this.store.get(sessionId)) {
       this.log.info(`malformed or stale mode button pressed by ${press.fromId}`);
       await api.answerCallbackQuery(press.id).catch(e => this.log.warn(`answering a mode button failed: ${e}`));
       return;
@@ -3388,6 +3691,21 @@ ${msg.text}`);
     } else this.launch(sessionId, undefined, [{ inbound }]);
     // The last command ended: the hub may go idle again.
     if (!this.execs?.running()) this.armIdle();
+  }
+
+  private async reportExecToCodex(sessionId: string, execId: string, content: string): Promise<boolean> {
+    if (!this.engineers) return false;
+    this.machineQueries++;
+    try {
+      if (this.engineerSwitchDone) await this.engineerSwitchDone;
+      if (!this.running) return false;
+      const answer = await this.engineers.runSystemReport?.(sessionId, execId, content);
+      if (answer === undefined || !this.running) return false;
+      if (answer) this.enqueue(sessionId, `codex-${sessionId}-exec-${execId}`, answer, true);
+      return true;
+    } finally {
+      this.endMachineQuery();
+    }
   }
 
   private deliverInbound(sessionId: string, inbound: Inbound): void {
@@ -3545,11 +3863,13 @@ ${msg.text}`);
 
   // Photos inside are downloaded like a photo message; a photo that fails keeps
   // its file_id in the text, as other files do.
-  private async richContent(api: TelegramApi, rich: RichMessage): Promise<string> {
+  private async richContent(api: TelegramApi, rich: RichMessage, images?: string[]): Promise<string> {
     const paths = new Map<string, string>();
     for (const id of richPhotos(rich)) {
       try {
-        paths.set(id, await api.downloadFile(id, this.opts.inboxDir));
+        const path = await api.downloadFile(id, this.opts.inboxDir);
+        paths.set(id, path);
+        images?.push(path);
       } catch (e) {
         this.log.warn(`photo download failed: ${e}`);
       }

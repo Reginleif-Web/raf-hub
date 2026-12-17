@@ -20,10 +20,15 @@ const CSWAP_PROFILE = /^(\d+)-/;
 // launchedMode and launchedModeOffset: the mode and transcript size at the last mode-specific launch.
 export type SessionRecord = {
   codexThreadId?: string;
+  codexMode?: 'default' | 'plan';
+  codexAutocompact?: number;
   codexContextImported?: boolean;
   codexClaudeHistoryHash?: string;
   claudeHandoffPending?: boolean;
   codexCheckpoint?: CodexCheckpoint;
+  codexLatestOwnerKey?: string;
+  codexReview?: CodexPendingReview;
+  codexPollAnswers?: Record<string, CodexPollAnswers>;
   // Keep idempotency keys even after later messages complete: replay must never execute an older input again.
   codexCheckpoints?: Record<string, CodexCheckpoint>;
   codexHistory?: { role: "user" | "assistant"; text: string }[];
@@ -41,19 +46,43 @@ export type SessionRecord = {
   renewedTo?: string;
 };
 
-export type CodexCheckpoint = { key: string; text: string; state: "pending" | "complete"; answer?: string };
-const codexCheckpointSchema = z.object({ key: z.string(), text: z.string(), state: z.enum(["pending", "complete"]), answer: z.string().optional() });
+export type CodexCheckpoint = { key: string; text: string; state: "pending" | "complete"; answer?: string; deferred?: boolean };
+export type CodexPollAnswers = { turnKey: string; answers: Record<string, string>; complete?: boolean };
+export type CodexPendingReview = {
+  ownerKey: string;
+  threadId: string;
+  turnId: string;
+  ownerText: string;
+  answer: string;
+  items: readonly Record<string, unknown>[];
+  history: NonNullable<SessionRecord["codexHistory"]>;
+  feedback?: string;
+};
+const codexCheckpointSchema = z.object({ key: z.string(), text: z.string(), state: z.enum(["pending", "complete"]),
+  answer: z.string().optional(), deferred: z.boolean().optional() });
+const codexHistorySchema = z.array(z.object({role: z.enum(["user", "assistant"]), text: z.string()}));
+const codexReviewSchema = z.object({
+  ownerKey: z.string(), threadId: z.string(), turnId: z.string(), ownerText: z.string(), answer: z.string(),
+  items: z.array(z.record(z.string(), z.unknown())), history: codexHistorySchema, feedback: z.string().optional(),
+});
 
 const dataSchema: z.ZodType<Record<string, SessionRecord>> = z.record(
   z.string(),
   z.object({
     codexThreadId: z.string().optional(),
+    codexMode: z.enum(['default', 'plan']).optional(),
+    codexAutocompact: z.number().int().positive().optional(),
     codexContextImported: z.boolean().optional(),
     codexClaudeHistoryHash: z.string().optional(),
     claudeHandoffPending: z.boolean().optional(),
     codexCheckpoint: codexCheckpointSchema.optional(),
+    codexLatestOwnerKey: z.string().optional(),
+    codexReview: codexReviewSchema.optional(),
+    codexPollAnswers: z.record(z.string(), z.object({
+      turnKey: z.string(), answers: z.record(z.string(), z.string()), complete: z.boolean().optional(),
+    })).optional(),
     codexCheckpoints: z.record(z.string(), codexCheckpointSchema).optional(),
-    codexHistory: z.array(z.object({role: z.enum(["user", "assistant"]), text: z.string()})).optional(),
+    codexHistory: codexHistorySchema.optional(),
     topicId: z.number().optional(),
     title: z.string(),
     project: z.string(),
@@ -106,6 +135,10 @@ export class SessionStore {
 
   get(sessionId: string): SessionRecord | undefined {
     return this.data[sessionId];
+  }
+
+  codexReviews(): [string, CodexPendingReview][] {
+    return Object.entries(this.data).flatMap(([id, record]) => record.codexReview && !record.renewedTo ? [[id, record.codexReview]] : []);
   }
 
   // Persistence succeeds before in-memory state becomes visible to a model dispatch.

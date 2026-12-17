@@ -14,11 +14,49 @@ class Server extends EventEmitter {
 }
 const settle = async () => { for (let i=0;i<20;i++) await Promise.resolve(); };
 const setup = (extra: any = {}) => { const server = new Server(); const client = new CodexConversation({ spawn: () => server as any, ...extra }); return { server, client }; };
+
+test('native compaction waits for completion and cannot be overlapped by a normal turn', async () => {
+  const {client,server} = setup();
+  await client.start({cwd:process.cwd()});
+  try {
+    const compact = client.compact();
+    const turn = client.turn('After compaction');
+    await settle();
+    const request = server.messages.find(entry => entry.method === 'thread/compact/start');
+    expect(request?.params).toEqual({threadId: 'thread-1'});
+    server.reply(request.id, {});
+    server.note('turn/started', {threadId:'thread-1',turn:{id:'compact-1'}});
+    server.note('turn/completed', {threadId:'foreign',turn:{id:'compact-1',status:'completed'}});
+    await settle();
+    expect(server.messages.some(entry => entry.method === 'turn/start')).toBe(false);
+    server.note('item/completed', {threadId:'thread-1',turnId:'compact-1',item:{type:'contextCompaction',id:'checkpoint'}});
+    server.note('turn/completed', {threadId:'thread-1',turn:{id:'compact-1',status:'completed'}});
+    await compact;
+    await settle();
+    server.finish('turn-1','done');
+    expect(await turn).toBe('done');
+  } finally { client.close(); }
+});
+
+test('compaction failure is rejected even when the native turn says completed', async () => {
+  const {client,server} = setup();
+  await client.start({cwd:process.cwd()});
+  try {
+    const outcome = client.compact().then(() => 'success', error => error.message);
+    await settle();
+    const request = server.messages.find(entry => entry.method === 'thread/compact/start');
+    server.reply(request.id, {});
+    server.note('turn/started', {threadId:'thread-1',turn:{id:'compact-1'}});
+    server.note('error', {threadId:'thread-1',turnId:'compact-1',willRetry:false,error:{message:'Compaction quota exhausted'}});
+    server.note('turn/completed', {threadId:'thread-1',turn:{id:'compact-1',status:'completed'}});
+    expect(await outcome).toBe('Compaction quota exhausted');
+  } finally { client.close(); }
+});
 describe('CodexConversation', () => {
   test('persists before work, preserves configuration and serializes turns', async () => {
     let persisted = false; const {client,server} = setup({ onThreadId: async () => { persisted = true; } });
     await client.start({ cwd: process.cwd() }); expect(persisted).toBe(true);
-    expect(server.messages.find(x => x.method === 'thread/start').params).toEqual({ cwd: process.cwd(), approvalsReviewer: 'user', approvalPolicy: 'on-request', sandbox: 'workspace-write' });
+    expect(server.messages.find(x => x.method === 'thread/start').params).toEqual({ cwd: process.cwd(), approvalPolicy: 'never' });
     const one = client.turn('first'); const two = client.turn('second'); await settle(); expect(server.messages.filter(x => x.method === 'turn/start')).toHaveLength(1);
     server.finish('turn-1','One'); expect(await one).toBe('One'); await settle(); server.finish('turn-2','Two'); expect(await two).toBe('Two'); client.close();
   });
@@ -72,4 +110,83 @@ test('owner callback remains visible as busy until settled after turn close',asy
  let respond!:(decision:'allow')=>void;
  const {client,server}=setup({onApproval:()=>new Promise(resolve=>respond=resolve)});await client.start({cwd:process.cwd()});const turn=client.turn('work').catch(error=>error);await settle();
  server.request(84,'item/commandExecution/requestApproval',{threadId:'thread-1',turnId:'turn-1',itemId:'cmd'});await settle();client.close();await turn;expect(client.busy()).toBe(true);respond('allow');await settle();expect(client.busy()).toBe(false);expect(server.messages.find(x=>x.id===84)).toBeUndefined();
+});
+
+test('Telegram disables prompts and inherits the owners access profile on start and resume', async () => {
+  for (const threadId of [undefined, 'thread-1']) {
+    const {client,server} = setup();
+    try {
+      await client.start({cwd:process.cwd(),threadId});
+      const request = server.messages.find(x => x.method === (threadId ? 'thread/resume' : 'thread/start'));
+      expect(request.params).toEqual({ cwd:process.cwd(), ...(threadId ? {threadId} : {}), approvalPolicy:'never' });
+    } finally { client.close(); }
+  }
+});
+
+test('Telegram images are attached as native inputs', async () => {
+  const {client,server} = setup();
+  await client.start({cwd:process.cwd()});
+  try {
+    const answer = client.turn('Look at this', ['photo.jpg']); await settle();
+    expect(server.messages.find(x => x.method === 'turn/start').params.input).toEqual([
+      {type:'text',text:'Look at this',text_elements:[]}, {type:'localImage',path:'photo.jpg'},
+    ]);
+    server.finish('turn-1','done'); await answer;
+  } finally { client.close(); }
+});
+
+test('the Telegram file service is configured when resuming an existing Codex thread', async () => {
+  const telegramMcp = {url:'http://127.0.0.1:123/engineer/files',http_headers:{Authorization:'Bearer fixture'}};
+  const {client,server} = setup({ telegramMcp });
+  await client.start({cwd:process.cwd(),threadId:'thread-1'});
+  try {
+    expect(server.messages.find(x => x.method === 'thread/resume').params.config?.mcp_servers.raf_telegram).toEqual(telegramMcp);
+  } finally { client.close(); }
+});
+test('completed work is reported to the caller with native turn identity and tool results', async () => {
+  const {client,server} = setup();
+  const reports: unknown[] = [];
+  await client.start({cwd:process.cwd()});
+  try {
+    const answer = client.turn('Work', [], (turn: unknown) => reports.push(turn));
+    await settle();
+    const item = { id:'cmd',type:'commandExecution',command:'git status',aggregatedOutput:'clean',status:'completed',exitCode:0 };
+    server.note('item/completed',{threadId:'thread-1',turnId:'foreign',item});
+    server.note('item/completed',{threadId:'thread-1',turnId:'turn-1',item});
+    expect(reports).toEqual([]);
+    server.finish('turn-1','Done');
+    expect(await answer).toBe('Done');
+    expect(reports).toEqual([{threadId:'thread-1',turnId:'turn-1',items:[item]}]);
+  } finally { client.close(); }
+});
+
+test('commentary is shown before the native turn completes and is not repeated in the answer', async () => {
+  const {client,server} = setup();
+  const progress: string[] = [];
+  await client.start({cwd:process.cwd()});
+  try {
+    const answer = client.turn('Work', [], undefined, (_id: string, text: string) => progress.push(text));
+    await settle();
+    const commentary = {id:'step',type:'agentMessage',phase:'commentary',text:'Choose a route next.'};
+    for (const turnId of ['foreign','turn-1','turn-1']) server.note('item/completed',{threadId:'thread-1',turnId,item:commentary});
+    expect(progress).toEqual(['Choose a route next.']);
+    server.note('turn/completed',{threadId:'thread-1',turn:{id:'turn-1',status:'completed',items:[]}});
+    expect(await answer).toBe('');
+  } finally { client.close(); }
+});
+
+test('RAF delegation and question guidance reach both new and resumed Telegram conversations', async () => {
+  for (const threadId of [undefined, 'thread-1']) {
+    const {client,server} = setup({
+      telegramMcp: {url:'http://127.0.0.1:123/engineer/files',http_headers:{}},
+      developerInstructions: async () => 'Use the RAF delegation ladder.',
+    });
+    try {
+      await client.start({cwd:process.cwd(),threadId});
+      const {params} = server.messages.find(x => x.method === (threadId ? 'thread/resume' : 'thread/start'));
+      expect(params.developerInstructions).toContain('Use the RAF delegation ladder.');
+      expect(params.developerInstructions).toContain('tg_ask_user');
+      expect(params.approvalPolicy).toBe('never');
+    } finally { client.close(); }
+  }
 });

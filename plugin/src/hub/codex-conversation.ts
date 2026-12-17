@@ -7,6 +7,17 @@ type Json = Record<string, any>;
 export type CodexOwnerRequest = { requestId: Id; method: string; threadId: string; turnId: string; params: Readonly<Json>; signal: AbortSignal };
 export type CodexApprovalDecision = 'allow' | 'deny';
 export type CodexQuestionAnswers = Record<string, { answers: string[] }>;
+export type CodexSendFiles = { paths: string[]; caption?: string; as_document?: boolean };
+export type CodexMode = 'default' | 'plan';
+export type CodexStatus = {
+  threadId: string; cwd: string; model?: string; active: boolean;
+  tokens?: { used: number; window: number | null };
+  limits?: { windowMinutes: number; usedPercent: number; resetsAt: string | null }[];
+};
+export type CodexTerminal = { active: boolean; output?: string };
+// Keep the newest command activity within one Telegram message after adding labels.
+const TERMINAL_TAIL_CHARS = 3000;
+
 export type CodexConversationOptions = {
   executable?: string;
   spawn?: (executable: string, args: string[], options: { cwd: string; stdio: 'pipe'; windowsHide: boolean; detached: boolean }) => ChildProcessWithoutNullStreams;
@@ -16,11 +27,20 @@ export type CodexConversationOptions = {
   /** Maximum UTF-8 bytes per transport frame and per accumulated answer. Default 8 MiB. */
   maxBufferBytes?: number;
   onThreadId?: (threadId: string) => void | Promise<void>;
+
+  telegramMcp?: { url: string; http_headers: Record<string, string>; tool_timeout_sec?: number };
+  developerInstructions?: () => Promise<string | undefined>;
+  onClose?: () => void;
   onApproval?: (request: CodexOwnerRequest) => Promise<CodexApprovalDecision>;
   onQuestion?: (request: CodexOwnerRequest) => Promise<CodexQuestionAnswers>;
 };
 type Pending = { resolve: (value: any) => void; reject: (error: Error) => void; timer: TimerHandle };
-type ActiveTurn = { id?: string; texts: Map<string, { text: string; phase?: string }>; resolve: (text: string) => void; reject: (e: Error) => void; abort: AbortController };
+export type CodexTurnReport = { threadId: string; turnId: string; items: readonly Record<string, unknown>[] };
+export type CodexCommentary = (itemId: string, text: string) => void;
+type ActiveTurn = { id?: string; texts: Map<string, { text: string; phase?: string }>; resolve: (text: string) => void; reject: (e: Error) => void; abort: AbortController;
+  reviewItems?: { entries: Record<string, unknown>[]; bytes: number };
+  commentary?: CodexCommentary;
+};
 
 /** One app-server connection and one persisted conversation. Recreate to reconnect. */
 export class CodexConversation {
@@ -39,13 +59,20 @@ export class CodexConversation {
   private queue: Promise<unknown> = Promise.resolve();
   private ready = false;
   private closed = false;
+  private cwd = '';
+  private model?: string;
+  private reasoningEffort: string | null = null;
+  private collaborationMode: CodexMode = 'default';
+  private tokenUsage?: CodexStatus['tokens'];
+  private terminalOutput = '';
+  private activeCompaction?: { confirmed: boolean; failure?: string };
   constructor(private readonly options: CodexConversationOptions = {}) {
     this.timers = options.timers ?? realTimers;
     this.limit = options.maxBufferBytes ?? 8 * 1024 * 1024;
     this.rpcTimeoutMs = options.requestTimeoutMs ?? 30_000; // Local RPC startup/ack budget; not a turn timeout.
     if (!(this.limit > 0) || !(this.rpcTimeoutMs > 0)) throw new Error('Invalid Codex transport limits');
   }
-  async start({ cwd, threadId }: { cwd: string; threadId?: string }): Promise<string> {
+  async start({ cwd, threadId, config }: { cwd: string; threadId?: string; config?: Record<string, unknown> }): Promise<string> {
     if (this.process || this.closed) throw new Error('Codex conversation already started or closed');
     const child = (this.options.spawn ?? nodeSpawn)(this.options.executable ?? 'codex', ['app-server', '--listen', 'stdio://'], { cwd, stdio: 'pipe', windowsHide: true, detached: process.platform !== 'win32' });
     this.process = child;
@@ -59,35 +86,116 @@ export class CodexConversation {
     try {
       await this.request('initialize', { clientInfo: { name: 'raf_hub', version: '1.0.0' }, capabilities: { experimentalApi: true } });
       this.send({ method: 'initialized' });
-      const result = await this.request(threadId ? 'thread/resume' : 'thread/start', { cwd, ...(threadId ? { threadId } : {}), approvalsReviewer: 'user', approvalPolicy: 'on-request', sandbox: 'workspace-write' });
+      const settings = { ...config, ...(this.options.telegramMcp ? { mcp_servers: { raf_telegram: this.options.telegramMcp } } : {}) };
+      const delegation = await this.options.developerInstructions?.();
+      const developerInstructions = [
+        delegation,
+        this.options.telegramMcp ? 'Use the RAF Telegram tool tg_ask_user for polls and substantive questions needing the owner’s answer. Never use polls for routine tool permissions.' : undefined,
+      ].filter(Boolean).join('\n\n');
+      const result = await this.request(threadId ? 'thread/resume' : 'thread/start', { cwd, ...(threadId ? { threadId } : {}), approvalPolicy: 'never',
+        ...(Object.keys(settings).length ? { config: settings } : {}), ...(developerInstructions ? { developerInstructions } : {}) });
       if (typeof result.thread?.id !== 'string' || (threadId && result.thread.id !== threadId)) throw new Error('Codex returned an invalid thread');
       this.threadId = result.thread.id;
+      this.cwd = typeof result.cwd === 'string' ? result.cwd : cwd;
+      this.model = typeof result.model === 'string' ? result.model : undefined;
+      this.reasoningEffort = typeof result.reasoningEffort === 'string' ? result.reasoningEffort : null;
+      this.collaborationMode = result.collaborationMode?.mode === 'plan' ? 'plan' : 'default';
       await this.options.onThreadId?.(this.threadId!);
       if (this.closed) throw new Error('Codex conversation closed during startup');
       this.ready = true;
       return this.threadId!;
     } catch (error) { this.fail(error instanceof Error ? error : new Error(String(error))); throw error; }
   }
-  turn(text: string): Promise<string> {
-    const run = this.queue.then(() => this.runTurn(text));
+  compact(): Promise<void> {
+    const run = this.queue.then(async () => {
+      if (!this.ready || this.closed) throw new Error('Codex conversation is not connected');
+      let resolve!: (value: string) => void, reject!: (error: Error) => void;
+      const completion = new Promise<string>((yes, no) => { resolve = yes; reject = no; });
+      const observed = completion.then(() => undefined, error => error as Error);
+      const active: ActiveTurn = { texts: new Map(), resolve, reject, abort: new AbortController() };
+      const state: NonNullable<CodexConversation['activeCompaction']> = { confirmed: false };
+      this.active = active;
+      this.activeCompaction = state;
+      try {
+        await this.request('thread/compact/start', { threadId: this.threadId });
+        const error = await observed;
+        if (error) throw error;
+        if (state.failure || !state.confirmed) throw new Error(state.failure ?? 'Codex did not confirm a completed compaction');
+      } catch (error) {
+        if (this.active === active) this.finishTurn(error instanceof Error ? error : new Error(String(error)));
+        throw error;
+      } finally { this.activeCompaction = undefined; }
+    });
     this.queue = run.catch(() => {});
     return run;
   }
-  private async runTurn(text: string): Promise<string> {
+  async mode(requested?: CodexMode): Promise<CodexMode> {
+    if (!requested || requested === this.collaborationMode) return this.collaborationMode;
+    if (!this.model) throw new Error('Codex did not report the model required to change its mode');
+    await this.request('thread/settings/update', {
+      threadId: this.threadId,
+      collaborationMode: { mode: requested, settings: { model: this.model, reasoning_effort: this.reasoningEffort, developer_instructions: null } },
+    });
+    this.collaborationMode = requested;
+    return requested;
+  }
+  async rename(name: string): Promise<void> {
+    await this.request('thread/name/set', { threadId: this.threadId, name });
+  }
+  async info(): Promise<CodexStatus> {
+    if (!this.ready || !this.threadId) throw new Error('Codex conversation is not connected');
+    const account = await this.request('account/rateLimits/read', {}).catch(() => undefined);
+    const limits = [account?.rateLimits?.primary, account?.rateLimits?.secondary].flatMap(window => {
+      if (typeof window?.windowDurationMins !== 'number' || typeof window.usedPercent !== 'number') return [];
+      const reset = typeof window.resetsAt === 'number' ? new Date(window.resetsAt * 1000) : undefined;
+      return [{ windowMinutes: window.windowDurationMins, usedPercent: window.usedPercent, resetsAt: reset && Number.isFinite(reset.getTime()) ? reset.toISOString() : null }];
+    });
+    return { threadId: this.threadId, cwd: this.cwd, model: this.model, active: Boolean(this.active), tokens: this.tokenUsage, limits: account ? limits : undefined };
+  }
+  terminal(): CodexTerminal {
+    return { active: Boolean(this.active), output: this.terminalOutput };
+  }
+  private observeStatus(method: string, p: Json): void {
+    if (method === 'thread/tokenUsage/updated') {
+      const usage = p.tokenUsage;
+      if (typeof usage?.last?.totalTokens === 'number') this.tokenUsage = { used: usage.last.totalTokens, window: typeof usage.modelContextWindow === 'number' ? usage.modelContextWindow : null };
+      return;
+    }
+    if (!this.active?.id || (p.turnId ?? p.turn?.id) !== this.active.id) return;
+    if (this.activeCompaction) {
+      if (method === 'item/completed' && p.item?.type === 'contextCompaction') this.activeCompaction.confirmed = true;
+      if (method === 'error' && p.willRetry === false && typeof p.error?.message === 'string') this.activeCompaction.failure = p.error.message;
+    }
+    if (method === 'item/started' && p.item?.type === 'commandExecution' && typeof p.item.command === 'string') {
+      this.terminalOutput = `${this.terminalOutput}\n$ ${p.item.command}\n`.slice(-TERMINAL_TAIL_CHARS);
+    }
+    if (method === 'item/commandExecution/outputDelta' && typeof p.delta === 'string') {
+      this.terminalOutput = `${this.terminalOutput}${p.delta}`.slice(-TERMINAL_TAIL_CHARS);
+    }
+  }
+  turn(text: string, images: readonly string[] = [], report?: (turn: CodexTurnReport) => void, commentary?: CodexCommentary): Promise<string> {
+    const run = this.queue.then(() => this.runTurn(text, images, report, commentary));
+    this.queue = run.catch(() => {});
+    return run;
+  }
+  private async runTurn(text: string, images: readonly string[], report?: (turn: CodexTurnReport) => void, commentary?: CodexCommentary): Promise<string> {
     if (!this.ready || this.closed) throw new Error('Codex conversation is not connected');
     let resolve!: (value: string) => void, reject!: (e: Error) => void;
     const completion = new Promise<string>((yes, no) => { resolve = yes; reject = no; });
     // Attach before awaiting the request: the process can disconnect before its acknowledgement.
     const observedCompletion = completion.then(text => ({ ok: true as const, text }), error => ({ ok: false as const, error }));
-    const active: ActiveTurn = { texts: new Map(), resolve, reject, abort: new AbortController() };
+    const active: ActiveTurn = { texts: new Map(), resolve, reject, abort: new AbortController(), commentary,
+      ...(report ? { reviewItems: { entries: [], bytes: 0 } } : {}),
+    };
     this.active = active;
     try {
-      const result = await this.request('turn/start', { threadId: this.threadId, input: [{ type: 'text', text, text_elements: [] }] });
+      const result = await this.request('turn/start', { threadId: this.threadId, input: [{ type: 'text', text, text_elements: [] }, ...images.map(path => ({ type: 'localImage', path }))] });
       if (typeof result.turn?.id !== 'string') throw new Error('Codex returned an invalid turn');
       if (active.id && active.id !== result.turn.id) throw new Error('Codex turn acknowledgement mismatch');
       active.id = result.turn.id;
       const completed = await observedCompletion;
       if (!completed.ok) throw completed.error;
+      if (report && this.threadId && active.id) report({ threadId: this.threadId, turnId: active.id, items: active.reviewItems?.entries ?? [] });
       return completed.text;
     } catch (error) {
       if (this.active === active) this.finishTurn(error instanceof Error ? error : new Error(String(error)));
@@ -108,6 +216,7 @@ export class CodexConversation {
   private fail(error: Error): void {
     if (this.closed) return;
     this.closed = true; this.ready = false; this.buffer = '';
+    this.options.onClose?.();
     for (const p of this.pending.values()) { this.timers.clearTimer(p.timer); p.reject(error); }
     this.pending.clear(); this.finishTurn(error);
     for (const controller of this.ownerRequests.values()) controller.abort();
@@ -135,7 +244,7 @@ export class CodexConversation {
     this.ownerRequests.clear();
     if (error) active.reject(error);
     else {
-      const values = [...active.texts.values()];
+      const values = [...active.texts.values()].filter(item => !active.commentary || item.phase !== 'commentary');
       const final = values.filter(x => x.phase === 'final_answer');
       active.resolve((final.length ? final : values).map(x => x.text).join('\n\n'));
     }
@@ -187,13 +296,26 @@ export class CodexConversation {
       return;
     }
     const p = message.params, active = this.active;
-    if (!p || !active || p.threadId !== this.threadId) return;
+    if (!p || p.threadId !== this.threadId) return;
+    this.observeStatus(message.method, p);
+    if (!active) return;
     if (message.method === 'turn/started' && !active.id && typeof p.turn?.id === 'string') active.id = p.turn.id;
     const turnId = p.turnId ?? p.turn?.id;
     if (!active.id || turnId !== active.id) return;
     if (message.method === 'item/completed' && p.item?.type === 'agentMessage') {
-      active.texts.set(p.item.id, { text: p.item.text ?? '', phase: p.item.phase });
+      const { id, phase, text = '' } = p.item;
+      const alreadyShown = active.texts.has(id);
+      active.texts.set(id, { text, phase });
       if (Buffer.byteLength([...active.texts.values()].map(x=>x.text).join('')) > this.limit) this.fail(new Error('Codex answer buffer limit exceeded'));
+      else if (!alreadyShown && phase === 'commentary' && text.trim() && !active.abort.signal.aborted) active.commentary?.(id, text);
+    }
+    if (message.method === 'item/completed' && active.reviewItems && p.item
+      && !['userMessage','reasoning'].includes(p.item.type) && p.item.phase !== 'final_answer') {
+      const bytes = Buffer.byteLength(JSON.stringify(p.item));
+      if (active.reviewItems.bytes + bytes <= this.limit) {
+        active.reviewItems.entries.push(p.item);
+        active.reviewItems.bytes += bytes;
+      }
     }
     if (message.method === 'turn/completed') this.finishTurn(p.turn.status === 'completed' ? undefined : new Error(p.turn.error?.message ?? `Codex turn ${p.turn.status}`));
   }

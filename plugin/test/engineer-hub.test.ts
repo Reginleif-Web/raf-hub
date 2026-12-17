@@ -2,6 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Hub, type HubOptions } from '../src/hub/hub.ts';
+import { EngineerRouter } from '../src/hub/engineer-router.ts';
 import { rigAction } from '../src/hub/rig.ts';
 import { en } from '../src/shared/i18n/en.ts';
 import { memLogger, offlineApi, tempDir } from './helpers.ts';
@@ -30,14 +31,24 @@ function fixture() {
   let provider = 'claude';
   let failPrepare = false;
   let busy = false;
-  const actions: string[] = [];
+  const actions: string[] = []; let receivedImages: readonly string[] | undefined;
   const router = {
     provider: () => provider,
     prepare: async () => { actions.push('prepare'); if (failPrepare) throw new Error('connection failed'); },
-    run: async (_id: string, key: string, text: string) => { actions.push(`codex:${key}:${text}`); return 'Codex response'; },
+    run: async (_id: string, key: string, text: string, images?: readonly string[]) => { receivedImages = images; actions.push(`codex:${key}:${text}`); return 'Codex response'; },
     handoff: async () => 'Historical context, not a new instruction',
     busy: () => busy,
-    interrupt: async () => { actions.push('interrupt'); },
+    stop: () => { actions.push('stop'); return actions.filter(action => action === 'stop').length === 1; },
+    compact: async (_id: string, options: { cleanup?: boolean; prompt?: string; window?: string }) => {
+      actions.push(`compact:${JSON.stringify(options)}`);
+    },
+    mode: async (_id: string, requested?: string) => {
+      if (requested) actions.push(`mode:${requested}`);
+      return requested ?? 'plan';
+    },
+    info: async () => ({threadId: 'native-thread', cwd: dir, model: 'codex-fixture', active: false, tokens: {used: 2000, window: 8000}}),
+    terminal: () => ({active: true, output: 'Native command output'}),
+    rename: async (_id: string, title: string) => { actions.push(`rename:${title}`); },
     close: () => { actions.push('close'); },
     disconnect: () => { actions.push('disconnect'); },
   };
@@ -65,8 +76,9 @@ function fixture() {
   const command = async (text: string, from?: number) => {
     await hub['processUpdate'](api, { update_id: 1, message: message(text, from) });
     while (hub['machineTasks'].size) await Promise.all([...hub['machineTasks']]);
+    while (hub['spawned'].size) await Promise.all([...hub['spawned']]);
   };
-  return { hub, actions, command, api, texts, message, router, clock, setBusy: (value: boolean) => { busy = value; }, fail: () => { failPrepare = true; }, provider: () => provider };
+  return { hub, actions, command, api, texts, message, router, clock, dir, receivedImages: () => receivedImages, setBusy: (value: boolean) => { busy = value; }, fail: () => { failPrepare = true; }, provider: () => provider };
 }
 
 test('owner switches after target is ready; foreign commands never select an engineer', async () => {
@@ -135,32 +147,89 @@ test('message arriving during preparation waits and goes only to the new enginee
   expect(f.actions.filter(action => action.startsWith('codex:')).length).toBe(1);
 });
 
-test('Codex approvals accept only an authorized owner and expire on cancellation', async () => {
-  const f = fixture();
-  const controller = new AbortController();
-  let answer: string | undefined;
-  const result = f.hub['codexApproval'](SESSION, { requestId: 7, method: 'item/commandExecution/requestApproval', threadId: 'thread', turnId: 'turn', params: { command: 'inspect files' }, signal: controller.signal }).then(value => { answer = value; });
-  const key = [...f.hub['permissions'].keys()][0];
-  await f.hub['processUpdate'](f.api, buttonPress({ chatId: '-1001', fromId: '5678', messageId: 1, data: `p:${key}:allow` }));
-  expect(answer).toBeUndefined();
-  await f.hub['processUpdate'](f.api, buttonPress({ chatId: '-1001', fromId: '1234', messageId: 1, data: `p:${key}:allow` }));
-  await result;
-  expect(answer).toBe('allow');
-  const canceled = new AbortController();
-  const second = f.hub['codexApproval'](SESSION, { requestId: 8, method: 'item/fileChange/requestApproval', threadId: 'thread', turnId: 'next', params: {}, signal: canceled.signal });
-  const staleKey = [...f.hub['permissions'].keys()][0];
-  canceled.abort();
-  expect(await second).toBe('deny');
-  expect(f.hub['permissions'].has(staleKey)).toBe(false);
-});
 
-test('stop targets Codex and unsupported controls never act on the old Claude window', async () => {
+test('stop closes Codex once and reports when the session is already stopped', async () => {
   const f = fixture();
   await f.command('/raf engineer codex');
   await f.command('/stop');
-  expect(f.actions).toContain('interrupt');
+  expect(f.texts).toContain(en.sessionEnded);
+  await f.command('/stop');
+  expect(f.texts).toContain(en.sessionNotRunning);
   await f.command('/terminal');
-  expect(f.texts.some(text => text.includes('not available for the Codex'))).toBe(true);
+  expect(f.texts.join('\n')).toContain('Native command output');
+});
+
+test('stopping an active Codex turn preserves its checkpoint and delivers the rest of the batch', async () => {
+  const f = fixture();
+  writeFileSync(join(f.dir, 'chief-engineer.json'), JSON.stringify({ version: 1, provider: 'codex' }));
+  const firstStarted = Promise.withResolvers<void>();
+  const firstTurn = Promise.withResolvers<string>();
+  const resumed: (string | undefined)[] = [];
+  let turns = 0;
+  const router = new EngineerRouter({
+    rigDir: f.dir, sessions: f.hub['store'],
+    createConversation: () => ({
+      start: async ({ threadId }) => { resumed.push(threadId); return 'native-thread'; },
+      turn: async () => {
+        if (++turns > 1) return 'Reply to the second message';
+        firstStarted.resolve();
+        return firstTurn.promise;
+      },
+      interrupt: async () => {},
+      close: () => firstTurn.reject(new Error('Transport closed')),
+    }),
+  });
+  f.hub['engineers'] = router;
+  try {
+    const first = f.message('First request');
+    const second = f.message('Second request');
+    const batch = f.hub['queueBatch'](SESSION, f.api, [first, second]);
+    await firstStarted.promise;
+    await f.command('/stop');
+    await batch;
+    const checkpoints = Object.values(f.hub['store'].get(SESSION)?.codexCheckpoints ?? {});
+    expect(checkpoints.map(checkpoint => [checkpoint.key, checkpoint.state])).toEqual([
+      [String(first.message_id), 'pending'], [String(second.message_id), 'complete'],
+    ]);
+    expect(resumed).toEqual([undefined, 'native-thread']);
+    expect(f.texts).toContain('Reply to the second message');
+  } finally { router.close(); }
+});
+
+test('Codex compaction and cleanup receive Telegram arguments as native controls', async () => {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  await f.command('/compact Preserve migration notes');
+  await f.command('/compact 80k');
+  await f.command('/compact auto');
+  await f.command('/cleanup Keep the recovery decision');
+  expect(f.actions.filter(action => action.startsWith('compact:'))).toEqual([
+    'compact:{"prompt":"Preserve migration notes"}', 'compact:{"window":"80000"}', 'compact:{"window":"auto"}',
+    'compact:{"cleanup":true,"prompt":"Keep the recovery decision"}',
+  ]);
+});
+
+test('Codex /mode and /info expose the selected thread and keep manual approvals disabled', async () => {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  await f.command('/mode plan');
+  await f.command('/mode manual');
+  await f.command('/info');
+  expect(f.actions.filter(action => action.startsWith('mode:'))).toEqual(['mode:plan']);
+  expect(f.texts.join('\n')).toContain('codex-fixture');
+  expect(f.texts.join('\n')).toContain('native-thread');
+  expect(f.texts.join('\n')).toContain('2000');
+});
+
+test('Codex /rename changes the native thread name and existing Telegram topic', async () => {
+  const f = fixture();
+  const topics: {id: number; name: string}[] = [];
+  f.api.editForumTopic = async (_chat, id, name) => { topics.push({id, name}); return true; };
+  await f.command('/raf engineer codex');
+  await f.command('/rename Planned\n changes');
+  expect(f.actions).toContain('rename:Planned changes');
+  expect(topics).toEqual([{id:12,name:'project · Planned changes'}]);
+  expect(f.hub['store'].get(SESSION)?.title).toBe('Planned changes');
 });
 
 test('regrouping retained Telegram messages never repeats a model action', async () => {
@@ -231,4 +300,151 @@ test('retained owner messages follow Codex even when an old Claude hello release
   await Promise.all([...f.hub['batchSends'].values()]);
   expect(f.actions.filter(action => action.startsWith('codex:')).length).toBe(1);
   expect(f.hub['launches'].size).toBe(0);
+});
+
+test('photo in a Telegram topic becomes a Codex image input', async () => {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  const path = join(f.dir, 'inbox', 'photo.jpg');
+  f.api.downloadFile = async () => path;
+  const {text: _text, ...envelope} = f.message('');
+  const messages = [{...envelope,caption:'Inspect the photo',photo:[{file_id:'photo',file_unique_id:'unique',width:100,height:100}]}];
+  await f.hub['sendBatch'](f.api,SESSION,messages,{messages,captured:false});
+  expect(f.receivedImages()).toEqual([path]);
+  expect(f.actions).toContain('codex:51:Inspect the photo');
+});
+
+test('Codex attaches photos to its own Telegram topic and cannot send files outside the session', async () => {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  const photo = join(f.dir, 'preview.png');
+  writeFileSync(photo, 'image fixture');
+  const delivered: Array<{topic:number | undefined,name:string,kind:string,caption:string}> = [];
+  f.api.sendFiles = async (_chat, topic, files, caption) => {
+    delivered.push({topic,name:files[0]!.name,kind:files[0]!.kind,caption});
+  };
+  const call = (path: string, token = 'fixture-token') => f.hub['codexFilesRequest'](new Request('http://127.0.0.1/engineer/files', {
+    method:'POST',
+    headers:{Accept:'application/json, text/event-stream','Content-Type':'application/json',Authorization:'Bearer '+token},
+    body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'tg_send_file',arguments:{paths:[path],caption:'Preview'}}}),
+  }));
+  f.hub['codexFileClients'].set('fixture-token',SESSION);
+  expect((await call(photo,'other-token')).status).toBe(401);
+  expect((await (await call(photo)).json()).result.isError).toBe(true);
+  f.hub['codexImages'].set(SESSION,new Set());
+  expect((await (await call(join(f.dir,'..','outside.txt'))).json()).result.isError).toBe(true);
+  expect((await (await call(photo)).json()).result.isError).toBeUndefined();
+  await turn();
+  expect(delivered).toEqual([{topic:12,name:'preview.png',kind:'photo',caption:'Preview'}]);
+});
+test('Codex MCP opens a Telegram poll and receives multiple checked answers', async () => {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  f.hub['codexFileClients'].set('poll-token',SESSION);
+  const request = () => f.hub['codexFilesRequest'](new Request('http://127.0.0.1/engineer/files',{
+    method:'POST',
+    headers:{Accept:'application/json, text/event-stream','Content-Type':'application/json',Authorization:'Bearer poll-token'},
+    body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'tg_ask_user',arguments:{
+      questions:[{header:'Plan',question:'Which tasks?',multiSelect:true,options:[{label:'First',description:''},{label:'Second',description:''}]}],
+    }}}),
+  }));
+  expect((await (await request()).json()).result.isError).toBe(true);
+  let release!: () => void;
+  f.router.run = async () => { await new Promise<void>(resolve => { release = resolve; }); return 'Finished'; };
+  const messages = [f.message('Ask a question')];
+  const delivery = f.hub['sendBatch'](f.api,SESSION,messages,{messages,captured:false});
+  await turn();
+  const result = request();
+  try {
+    await turn();
+    const [poll] = [...f.hub['polls'].values()];
+    expect(poll).toBeDefined();
+    for (const [button] of questionButtons(en,poll).slice(0,3)) {
+      await f.hub['processUpdate'](f.api,buttonPress({chatId:'-1001',fromId:'1234',messageId:poll.messageIds[0] ?? 1,data:button.data}));
+    }
+    const answer = JSON.parse((await (await result).json()).result.content[0].text);
+    expect(answer).toEqual({decision:'allow',answers:{'Which tasks?':'First, Second'}});
+  } finally { release(); await delivery; await result; }
+});
+
+test('a typed answer survives a disconnected Codex poll that has more questions', async () => {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  f.hub['codexFileClients'].set('poll-token',SESSION);
+  const connected = new AbortController();
+  const options = [{label:'One',description:''},{label:'Two',description:''}];
+  let release!: () => void;
+  f.router.run = async () => { await new Promise<void>(resolve => { release = resolve; }); return 'Finished'; };
+  const messages = [f.message('Ask two questions')];
+  const delivery = f.hub['sendBatch'](f.api,SESSION,messages,{messages,captured:false});
+  await turn();
+  const result = f.hub['codexFilesRequest'](new Request('http://127.0.0.1/engineer/files',{
+    method:'POST', signal:connected.signal,
+    headers:{Accept:'application/json, text/event-stream','Content-Type':'application/json',Authorization:'Bearer poll-token'},
+    body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'tg_ask_user',arguments:{
+      questions:['First question', 'Second question'].map(question => ({header:'Ruling',question,options})),
+    }}}),
+  }));
+  try {
+    await turn();
+    const [poll] = [...f.hub['polls'].values()];
+    expect(await f.hub['toPoll'](f.api,SESSION,f.message('Custom answer'))).toBeUndefined();
+    await f.hub['takeAnswer'](poll.key);
+    connected.abort();
+    await result;
+    await turn();
+    expect(f.hub['polls'].size).toBe(0);
+    expect(f.hub['store'].get(SESSION)?.codexPollAnswers).toMatchObject({
+      [poll.key]: {turnKey:String(messages[0].message_id),complete:false,answers:{'First question':'Custom answer'}},
+    });
+  } finally { connected.abort(); release(); await delivery; await result.catch(() => {}); }
+});
+
+test('a topic shell command does not block Telegram intake while Codex waits on the owner', async () => {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  let release!: () => void;
+  f.router.run = async () => { await new Promise<void>(resolve => { release = resolve; }); return 'Finished'; };
+  await f.hub['deliver'](f.api,SESSION,f.message('Ask first'));
+  await f.clock.advance(0);
+  let done = false;
+  const shell = f.hub['processUpdate'](f.api, { update_id:1, message:f.message('/bash git status') }).then(() => { done = true; });
+  try {
+    await turn();
+    expect(done).toBe(true);
+  } finally { release(); await shell; await Promise.all([...f.hub['batchSends'].values()]); }
+});
+
+test('a parked Claude hook cannot open a poll in a topic selected for Codex', async () => {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  const result = await f.hub['handleHttp'](new Request('http://127.0.0.1/question',{
+    method:'POST',
+    body:JSON.stringify({session_id:SESSION,tool_use_id:'parked-claude',tool_input:{
+      questions:[{header:'Test',question:'May I?',options:[{label:'No',description:''}]}],
+    }}),
+  }), {timeout(){}} as never);
+  expect(f.hub['polls'].size).toBe(0);
+  expect(await result?.json()).toMatchObject({decision:'deny'});
+});
+
+test('a saved reflection verdict resumes once and follows its original answer', async () => {
+  const f = fixture();
+  await f.command('/raf engineer codex');
+  f.hub['opts'].rigDir = f.dir;
+  f.hub['store'].patch(SESSION, { codexReview: {
+    ownerKey:'51',threadId:'thread',turnId:'turn',ownerText:'Request',answer:'Original answer',
+    history:[],items:[],feedback:'Clarify the result',
+  } });
+  const invoked: string[] = [];
+  Object.assign(f.router, { reflect: async (_id:string,key:string,thread:string,feedback:string) => {
+    invoked.push([key,thread,feedback].join('|'));
+    return 'Follow-up answer';
+  } });
+  await f.hub['resumeCodexReviews']();
+  await f.hub['resumeCodexReviews']();
+  await turn();
+  expect(invoked).toEqual(['51|thread|Clarify the result']);
+  expect(f.texts.filter(text => text.endsWith('answer'))).toEqual(['Original answer','Follow-up answer']);
+  expect(f.hub['store'].get(SESSION)?.codexReview).toBeUndefined();
 });

@@ -86,6 +86,7 @@ export type Poll = {
   sessionId: string;
   // The tool call it asks for (an older hook sends no id).
   toolUseId?: string | undefined;
+  codexTurnKey?: string | undefined;
   started: boolean;
   questions: AskQuestion[];
   answers: Record<string, string>;

@@ -74,7 +74,7 @@ export const turnFailedBody: z.ZodType<TurnFailedBody> = z.object({
   session_id: z.string(),
 });
 
-const askQuestion: z.ZodType<AskQuestion> = z.object({
+export const askQuestion: z.ZodType<AskQuestion> = z.object({
   question: z.string(),
   header: z.string(),
   options: z.array(z.object({ label: z.string(), description: z.string(), preview: z.string().optional() })).min(1),
