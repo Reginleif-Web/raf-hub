@@ -38,6 +38,8 @@ export type RigCleanup = z.infer<typeof rigCleanupSchema>;
 export type RigRun = z.infer<typeof rigRunSchema>;
 export type RigMode = z.infer<typeof rigModeSchema>;
 export type RigRunOptions = { account?: string; mode?: PermissionMode };
+// `raf session start`: a NEW Claude conversation under the session's id, in `cwd` (an absolute folder).
+export type RigStartOptions = { cwd: string; account?: string };
 
 export function isPermissionMode(value: unknown): value is PermissionMode {
   return modeSchema.safeParse(value).success;

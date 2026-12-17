@@ -1,7 +1,7 @@
 import type { Language, Messages } from "../shared/i18n/index.ts";
 import type { InfoData } from "../shared/info-data.ts";
 import type { Platform } from "../shared/platform.ts";
-import type { PermissionMode, RigAutocompact, RigCleanup, RigCompact, RigMode, RigRename, RigRun, RigRunOptions, RigStop, SessionProgress } from "./rig-session.ts";
+import type { PermissionMode, RigAutocompact, RigCleanup, RigCompact, RigMode, RigRename, RigRun, RigRunOptions, RigStartOptions, RigStop, SessionProgress } from "./rig-session.ts";
 
 import { spawn } from "child_process";
 import { homedir } from "os";
@@ -23,6 +23,7 @@ const FEATURE_NAME = /^[a-z][a-z0-9-]*$/;
 // Both start with a letter, digit or underscore: a value with a leading "-" is never put on the command line.
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9-]{0,99}$/;
 const ACCOUNT = /^[\w@][\w.@-]*$/;
+const ABSOLUTE_PATH = /^(?:[A-Za-z]:[\\/]|[\\/])/;
 const WINDOWS_META = /([()\][%!^"`<>&|;, *?])/g;
 const SIMPLE_ARGUMENT = /^[A-Za-z0-9_.@/-]+$/;
 // rig feature, rig status, rig language and rig info take no lock, so they answer fast; a longer one is a failure.
@@ -295,6 +296,15 @@ export class Rig {
     if (options.account !== undefined && !ACCOUNT.test(options.account)) return Promise.resolve({ ok: false, error: { kind: "badAccount" } });
     if (options.mode !== undefined && !isPermissionMode(options.mode)) return Promise.resolve({ ok: false, error: { kind: "badMode" } });
     return this.sessionQuery(sessionId, ["run", ...(options.mode ? ["--mode", options.mode] : []), ...(options.account ? ["--account", options.account] : [])], rigRunSchema, onProgress);
+  }
+
+  // A new Claude conversation under an id that has none (`raf session run` only resumes an existing one and refuses
+  // the id with session-unknown). The answer is the one of `run`.
+  start(sessionId: string, options: RigStartOptions, onProgress?: (state: SessionProgress) => void): Promise<RigResult<RigRun>> {
+    if (options.account !== undefined && !ACCOUNT.test(options.account)) return Promise.resolve({ ok: false, error: { kind: "badAccount" } });
+    // An absolute path never begins with "-", so raf cannot read the folder as an option.
+    if (!ABSOLUTE_PATH.test(options.cwd)) return Promise.resolve({ ok: false, error: { kind: "failure", message: "the session folder is not an absolute path" } });
+    return this.sessionQuery(sessionId, ["start", "--cwd", options.cwd, ...(options.account ? ["--account", options.account] : [])], rigRunSchema, onProgress);
   }
 
   mode(sessionId: string, mode: PermissionMode, onProgress?: (state: SessionProgress) => void): Promise<RigResult<RigMode>> {

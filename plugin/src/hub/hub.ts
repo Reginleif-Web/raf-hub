@@ -3034,6 +3034,12 @@ ${msg.text}`);
     return this.opts.projectsDir ? sessionTranscript(sessionId, this.opts.projectsDir) : undefined;
   }
 
+  // The record has a Codex thread and neither a transcript the hook named nor one found by the id: Claude never ran
+  // under this id, so `session run` would refuse it. A record with any trace of a Claude conversation is resumed.
+  private needsNewClaudeSession(sessionId: string, rec: SessionRecord): boolean {
+    return Boolean(rec.codexThreadId && rec.cwd && !rec.transcript && !this.transcriptOf(sessionId));
+  }
+
   // Starts a session without a window with `rig session run`: the account given, else the one it ran on
   // last. The messages wait until the session connects; one start at a time.
   private launch(sessionId: string, account: string | undefined, held: Held[]): void {
@@ -3061,8 +3067,15 @@ ${msg.text}`);
     this.capturePending(sessionId);
     this.launchEnds.delete(sessionId);
     this.launchNotice(sessionId, this.m().launching({ account: chosen ? literal(chosen) : undefined }));
-    this.log.info(`starting session ${sessionId} with rig${chosen ? `, account ${chosen}` : ""}`);
-    this.spawn(this.rig.run(sessionId, chosen ? { account: chosen } : {}, this.launchProgress(sessionId)).then(result => {
+    // A topic made while Codex was the chief engineer has no Claude conversation to resume: a new one starts under the
+    // same id, and the Codex history goes to it with the first message like any handoff.
+    const fresh = this.needsNewClaudeSession(sessionId, rec);
+    this.log.info(`${fresh ? "starting a new Claude session" : "starting session"} ${sessionId} with rig${chosen ? `, account ${chosen}` : ""}`);
+    if (fresh) this.store.patch(sessionId, { claudeHandoffPending: true });
+    const progress = this.launchProgress(sessionId);
+    const started = fresh && rec.cwd ? this.rig.start(sessionId, { cwd: rec.cwd, ...(chosen ? { account: chosen } : {}) }, progress)
+      : this.rig.run(sessionId, chosen ? { account: chosen } : {}, progress);
+    this.spawn(started.then(result => {
       if (!result.ok) {
         if (result.error.kind === "rig") this.log.warn(`session ${sessionId}: rig refused to start it (${result.error.code}): ${result.error.message}`);
         this.abandonLaunch(sessionId, entry);

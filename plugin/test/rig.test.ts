@@ -284,6 +284,16 @@ describe("rig contract", () => {
     expect(f.calls).toEqual([]);
   });
 
+  test("start asks for a new session by id with its absolute folder, and never lets a folder read as an option", async () => {
+    const f = fixture("linux");
+    f.output({ code: 0, stdout: JSON.stringify({ session: SESSION, pid: 7, mode: null, account: null }), stderr: "" });
+    expect(await f.rig.start(SESSION, { cwd: "/work/project", account: "2" })).toMatchObject({ ok: true });
+    expect(f.calls.map(argv => argv.slice(1))).toEqual([["session", "start", SESSION, "--cwd", "/work/project", "--account", "2"]]);
+    for (const cwd of ["--help", "relative/dir", ""]) expect(await f.rig.start(SESSION, { cwd })).toMatchObject({ ok: false, error: { kind: "failure" } });
+    expect(await f.rig.start(SESSION, { cwd: "/work", account: "--mode" })).toEqual({ ok: false, error: { kind: "badAccount" } });
+    expect(f.calls).toHaveLength(1);
+  });
+
   test("bad /rig arguments answer the usage that lists every form", () => {
     for (const args of ["", "bogus", "status now", "language xx"]) {
       expect(rigAction({ name: "rig", args }, en)).toEqual({ ok: false, error: en.rigUsage });

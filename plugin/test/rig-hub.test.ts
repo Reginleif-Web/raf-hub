@@ -95,6 +95,22 @@ test("terminal commands and buttons work without an agent window and reject stra
   expect(actions).toEqual([{ generation: "one", revision: 1, key: "enter" }]);
 });
 
+// A new Claude session in a fresh folder opens with the folder-trust question before it registers with the hub. The
+// relay owns that screen, so the owner sees it and answers with the Enter and Esc buttons; the hub never answers it.
+test("the folder-trust question of a new session reaches the topic with Enter and Esc buttons before the session registers", async () => {
+  const f = fixture();
+  writeFileSync(join(f.dir, "session.json"), "{}");
+  const shown: { text: string; buttons: string[] }[] = [];
+  const trust = "Do you trust the files in this folder?\n\n 1. Yes, proceed\n 2. No, exit\n\nEnter to confirm · Esc to cancel";
+  f.hub["terminals"] = new TerminalRelay({ directory: f.dir, known: sid => sid === "session", connected: () => false,
+    request: async () => ({ session: "session", generation: "one", revision: 1, screen: trust, status: "running", recoveries: 0 }),
+    show: (_sid, text, _entities, buttons) => { shown.push({ text, buttons: buttons.flat().map(button => button.text) }); }, warn: () => {} });
+  await f.hub["terminals"].scan();
+  expect(shown).toHaveLength(1);
+  expect(shown[0].text).toContain("Do you trust the files in this folder?");
+  expect(shown[0].buttons).toEqual(expect.arrayContaining(["Enter", "Esc"]));
+});
+
 test("refreshing a terminal keyboard updates buttons even when its screen text is unchanged", async () => {
   const f = fixture({ cardEditMs: 0, cardGapMs: 0 });
   const oldButtons = [[{ text: "Enter", data: "old-frame" }]];

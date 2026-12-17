@@ -32,6 +32,8 @@ function fixture() {
   let failPrepare = false;
   let busy = false;
   const actions: string[] = []; let receivedImages: readonly string[] | undefined;
+  // The `raf session <sub> <id> …` calls the hub made, as the words after `session`.
+  const sessionCalls: string[][] = [];
   const router = {
     provider: () => provider,
     prepare: async () => { actions.push('prepare'); if (failPrepare) throw new Error('connection failed'); },
@@ -62,6 +64,11 @@ function fixture() {
     findRig: () => '/bin/raf',
     runRig: async (invocation: { argv: string[] }) => {
       const words = invocation.argv;
+      const at = words.indexOf('session');
+      if (at >= 0) {
+        sessionCalls.push(words.slice(at + 1));
+        return { code: 0, stdout: JSON.stringify({ session: SESSION, pid: 4242, mode: null, account: null }), stderr: '' };
+      }
       const index = words.indexOf('engineer');
       const next = words[index + 1];
       if (index >= 0 && (next === 'codex' || next === 'claude')) { provider = next; actions.push(`select:${next}`); }
@@ -78,7 +85,7 @@ function fixture() {
     while (hub['machineTasks'].size) await Promise.all([...hub['machineTasks']]);
     while (hub['spawned'].size) await Promise.all([...hub['spawned']]);
   };
-  return { hub, actions, command, api, texts, message, router, clock, dir, receivedImages: () => receivedImages, setBusy: (value: boolean) => { busy = value; }, fail: () => { failPrepare = true; }, provider: () => provider };
+  return { hub, actions, sessionCalls, command, api, texts, message, router, clock, dir, receivedImages: () => receivedImages, setBusy: (value: boolean) => { busy = value; }, fail: () => { failPrepare = true; }, provider: () => provider };
 }
 
 test('owner switches after target is ready; foreign commands never select an engineer', async () => {
@@ -447,4 +454,31 @@ test('a saved reflection verdict resumes once and follows its original answer', 
   expect(invoked).toEqual(['51|thread|Clarify the result']);
   expect(f.texts.filter(text => text.endsWith('answer'))).toEqual(['Original answer','Follow-up answer']);
   expect(f.hub['store'].get(SESSION)?.codexReview).toBeUndefined();
+});
+
+// A topic made while Codex was the chief engineer has a Codex thread and no Claude conversation. `raf session run`
+// resumes an existing conversation only (session-unknown otherwise), so the hub asks raf to start a new one under the
+// same id, in the record's folder.
+test('Claude selected, topic made under Codex: the hub starts a new Claude session with the same id in its cwd', async () => {
+  const f = fixture();
+  f.hub['store'].patch(SESSION, { codexThreadId: 'native-thread', codexHistory: [{ role: 'user', text: 'Earlier request' }, { role: 'assistant', text: 'Earlier answer' }] });
+  await f.command('Continue the project');
+  expect(f.sessionCalls).toEqual([['start', SESSION, '--cwd', f.dir]]);
+  // Codex history reaches the new Claude session as untrusted context with the first message it connects to.
+  expect(f.hub['store'].get(SESSION)?.claudeHandoffPending).toBe(true);
+});
+
+test('a topic with a Claude transcript is resumed, never started again under its id', async () => {
+  const f = fixture();
+  const transcript = join(f.dir, `${SESSION}.jsonl`);
+  writeFileSync(transcript, '');
+  f.hub['store'].patch(SESSION, { codexThreadId: 'native-thread', transcript });
+  await f.command('Continue the project');
+  expect(f.sessionCalls).toEqual([['run', SESSION]]);
+});
+
+test('a topic that never had Codex is resumed as before', async () => {
+  const f = fixture();
+  await f.command('Continue the project');
+  expect(f.sessionCalls).toEqual([['run', SESSION]]);
 });

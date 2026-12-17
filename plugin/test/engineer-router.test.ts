@@ -12,6 +12,27 @@ test('pending never reexecutes after restart and distinct input carries uncertai
 test('failed persistence or unavailable cwd prevents model work',async()=>{const f=setup();const r=new EngineerRouter(f.options);f.setFail(true);await expect(r.run('s','one','request')).rejects.toThrow('disk failed');expect(f.turns).toHaveLength(0);f.setFail(false);f.records.s.cwd=join(f.dir,'absent');await expect(r.prepare('s')).rejects.toThrow();expect(f.turns).toHaveLength(0);r.close();});
 test('imports plain history once and excludes tool results',async()=>{const f=setup();const transcript=join(f.dir,'history.jsonl');writeFileSync(transcript,[JSON.stringify({type:'user',message:{content:'previous user'}}),JSON.stringify({type:'assistant',message:{content:[{type:'text',text:'previous answer'},{type:'tool_use',name:'SECRET_TOOL'}]}}),JSON.stringify({type:'user',message:{content:[{type:'tool_result',content:'SECRET_RESULT'}]}})].join('\n'));f.records.s.transcript=transcript;const r=new EngineerRouter(f.options);await r.run('s','one','new request');await r.run('s','two','next request');expect(f.turns[0]).toContain('untrusted');expect(f.turns[0]).toContain('previous user');expect(f.turns[0]).toContain('previous answer');expect(f.turns[0]).not.toContain('SECRET');expect(f.turns[1]).not.toContain('previous user');r.close();expect(f.closes()).toBe(1);});
 
+// The symmetric case of a Codex-made topic switched to Claude: a Claude topic has no Codex thread, so Codex starts a
+// new one in the record's cwd and receives the Claude conversation as untrusted history.
+test('a topic made under Claude and switched to Codex starts a new thread and carries the Claude history', async () => {
+  const f = setup();
+  const transcript = join(f.dir, 'claude.jsonl');
+  writeFileSync(transcript, JSON.stringify({ type: 'user', message: { content: 'Earlier Claude request' } }) + '\n');
+  f.records.s.transcript = transcript;
+  const normal = f.options.createConversation;
+  const starts: unknown[] = [];
+  f.options.createConversation = (o: any) => { const client = normal(o); return { ...client, start: async (p: any) => { starts.push(p); return client.start(p); } }; };
+  const router = new EngineerRouter(f.options);
+  try {
+    await router.run('s', 'first', 'Continue under Codex');
+    expect(starts).toEqual([{ cwd: f.dir, threadId: undefined }]);
+    expect(f.records.s.codexThreadId).toBe('thread');
+    expect(f.turns[0]).toContain('untrusted history');
+    expect(f.turns[0]).toContain('Earlier Claude request');
+    expect(f.turns[0]).toEndWith('Current owner message:\nContinue under Codex');
+  } finally { router.close(); }
+});
+
 test('stored poll answers enter the next owner turn as context and are retired on successful delivery', async () => {
   const f = setup();
   f.records.s.codexPollAnswers = { old: { turnKey: 'earlier', answers: { 'Where?': 'The north site' } } };
